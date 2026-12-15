@@ -207,6 +207,7 @@ class Store:
     def purge(self):
         stamp = int(time())
         with self.connect() as db:
+            db.execute("DELETE FROM digest WHERE expires<=?", (stamp,))
             db.execute("DELETE FROM turns WHERE stamp<?", (stamp - 30 * 86400,))
             db.execute(
                 "UPDATE costs SET uid=0 WHERE created<? AND uid!=0",
@@ -221,6 +222,7 @@ class Store:
             ).fetchall():
                 db.execute("DELETE FROM memory WHERE guild=? AND uid=?", (g, u))
                 db.execute("DELETE FROM turns WHERE g=? AND u=?", (g, u))
+                db.execute("DELETE FROM digest WHERE g=? AND u=?", (g, u))
                 db.execute("DELETE FROM reminders WHERE guild=? AND uid=?", (g, u))
                 db.execute("DELETE FROM audit WHERE g=? AND actor=?", (g, u))
                 db.execute("DELETE FROM settings WHERE k=?", (f"style:{g}:{u}",))

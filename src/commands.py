@@ -162,6 +162,7 @@ def register_extra(bot):
                 "DELETE FROM memory WHERE guild=? AND uid=? AND shared=0", g, u
             )
             await bot.sql("DELETE FROM turns WHERE g=? AND u=?", g, u)
+            await bot.sql("DELETE FROM digest WHERE g=? AND u=?", g, u)
             await bot.sql("DELETE FROM settings WHERE k=?", f"style:{g}:{u}")
             await bot.sql("INSERT INTO erasures(stamp) VALUES(?)", int(time.time()))
             for key in list(bot.latest):
@@ -299,6 +300,67 @@ def register_extra(bot):
             view=Panel(bot),
             ephemeral=True,
         )
+
+    @cmd(
+        name="일정수정", description="현재 채널에서 내가 만든 알림의 시간과 내용을 수정"
+    )
+    async def change(
+        i: discord.Interaction,
+        번호: int,
+        분: app_commands.Range[int, 1, 525600],
+        내용: app_commands.Range[str, 1, 500],
+    ):
+        if sensitive(내용):
+            return await respond(i, "민감한 내용을 제거해줘.")
+        rows = await bot.sql(
+            "UPDATE reminders SET stamp=?,body=? WHERE id=? AND guild=? AND channel=? AND uid=? RETURNING stamp",
+            int(time.time()) + 분 * 60,
+            내용,
+            번호,
+            i.guild_id,
+            i.channel_id,
+            i.user.id,
+        )
+        await respond(
+            i,
+            f"변경 완료 · <t:{rows[0][0]}:f>"
+            if rows
+            else "이 채널의 내 일정 번호를 확인해줘.",
+        )
+
+    @cmd(
+        name="점검", description="현재 서버 권한과 Gemini 모델 접근 상태 확인 (소유자)"
+    )
+    async def check(i: discord.Interaction):
+        if not owner(i):
+            return await respond(i, "소유자 전용이야.")
+        await i.response.defer(ephemeral=True)
+        from .ai import RATES
+
+        permissions = [
+            "view_channel",
+            "read_message_history",
+            "send_messages",
+            "attach_files",
+            "send_polls",
+        ]
+        missing = [k for k in permissions if not getattr(i.app_permissions, k, False)]
+        report = ["현재 채널 누락 권한 · " + (", ".join(missing) or "없음")]
+        for model in RATES:
+            try:
+                async with bot.session.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models/" + model,
+                    headers={"x-goog-api-key": bot.key},
+                    allow_redirects=False,
+                    timeout=8,
+                ) as response:
+                    report.append(model + " · HTTP " + str(response.status))
+            except Exception as exc:
+                report.append(model + " · " + type(exc).__name__)
+        report.append(
+            "모델 메타데이터만 조회했어. 실제 생성이나 크레딧 차감은 검증하지 않아."
+        )
+        await respond(i, "\n".join(report))
 
 
 class Panel(discord.ui.View):

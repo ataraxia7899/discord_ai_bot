@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import re
 import time
 from contextlib import AsyncExitStack
@@ -9,7 +10,7 @@ import discord
 from .ai import DEFAULT, IMAGE, called, clean
 from .files import attachments
 from .local import alarm, route, simple, strip_call, ttl
-from .memory import adapt
+from .memory import adapt, consolidate
 from .store import Blocked
 
 
@@ -313,6 +314,7 @@ async def respond(bot, m, key, ref, previous, request, force):
         raise
     if (
         not sensitive(text)
+        and "기억하지" not in text
         and not items
         and await asyncio.to_thread(bot.store.setting, "off:memory") != "1"
     ):
@@ -325,6 +327,10 @@ async def respond(bot, m, key, ref, previous, request, force):
             clean(answer)[:1200],
             int(time.time()),
         )
+        try:
+            await consolidate(bot, req, g, uid)
+        except Exception as exc:
+            logging.warning("이전 질문 요약 건너뜀 %s", type(exc).__name__)
     if key not in bot.latest or bot.latest[key][2] < req:
         bot.latest[key] = (
             time.monotonic(),

@@ -47,6 +47,12 @@ def simple(text):
     t = strip_call(text).replace(",", "")
     if re.fullmatch(r"(?:지금 )?(?:몇 시야|몇시야|현재 시간|오늘 날짜)\??", t):
         return now().strftime("%Y-%m-%d %H:%M KST")
+    sale = re.fullmatch(r"(\d{1,13})원\s*(\d{1,3}(?:\.\d+)?)%\s*할인.*", t)
+    if sale and 0 <= float(sale[2]) <= 100:
+        return f"할인가 {int(sale[1]) * (1 - float(sale[2]) / 100):,.0f}원"
+    gain = re.fullmatch(r"(\d{1,13})원?에서\s*(\d{1,13})원?\s*수익률.*", t)
+    if gain and int(gain[1]):
+        return f"수익률 {(int(gain[2]) / int(gain[1]) - 1) * 100:+.2f}%"
     if t.startswith("주사위"):
         return f"🎲 {random.randint(1, 6)}"
     m = re.fullmatch(r"(\d{1,13})원\s*(\d{1,5})명.*", t)

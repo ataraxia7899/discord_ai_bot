@@ -229,3 +229,39 @@ class Isolation(Base, unittest.TestCase):
         self.db.reserve("r", 1, IMAGE, 100, "image")
         self.db.settle("r", 50)
         self.assertEqual(Store(self.db.path).report()[2:], (50, 0))
+
+
+class FinalChecks(Base, unittest.IsolatedAsyncioTestCase):
+    async def test_digest_scope(self):
+        from src.memory import consolidate, private_context
+
+        bot = Chun(1, {2}, self.db, "test")
+        bot.ai = AsyncMock()
+        bot.ai.generate.return_value = "취미 대화 요약"
+        self.db.query(
+            "INSERT INTO turns VALUES(2,1,9,'other','secret',?)", int(time.time())
+        )
+        with self.db.connect() as db:
+            db.executemany(
+                "INSERT INTO turns VALUES(2,1,3,?,?,?)",
+                [(f"메시지 {n}", "답변", int(time.time())) for n in range(24)],
+            )
+        await consolidate(bot, 1, 2, 3)
+        self.assertNotIn("other", str(bot.ai.generate.await_args))
+        self.assertIn("취미 대화 요약", private_context(self.db, 2, 3, "취미"))
+        self.assertNotIn("취미 대화 요약", private_context(self.db, 2, 9, "취미"))
+        await consolidate(bot, 2, 2, 3)
+        self.assertEqual(bot.ai.generate.await_count, 1)
+
+    async def test_schedule_permissions(self):
+        bot = Chun(1, {2}, self.db, "test")
+        entry = self.db.schedule(2, 5, 3, 1, "old", 0)
+        actor = NS(user=NS(id=4), guild_id=2, channel_id=5, response=MagicMock())
+        actor.response.is_done.return_value = False
+        actor.response.send_message = AsyncMock()
+        await bot.tree.get_command("일정수정").callback(actor, entry, 10, "new")
+        self.assertEqual(self.db.query("SELECT body FROM reminders"), [("old",)])
+
+    async def test_math(self):
+        self.assertIn("8,000", simple("춘식아 10000원 20% 할인"))
+        self.assertIn("+25.00%", simple("춘식아 100원에서 125원 수익률"))
