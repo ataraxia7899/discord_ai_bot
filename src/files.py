@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZipFile
@@ -11,6 +11,7 @@ from defusedxml.ElementTree import iterparse
 
 from .privacy import clean
 from .store import Blocked
+from .vertex import InlineFile
 
 M = 1024**2
 TYPES = {
@@ -152,6 +153,7 @@ async def upload(bot, f, size, mime):
 async def attachments(bot, items):
     validate(items)
     remote = []
+    temp_files = ExitStack()
     parts = []
     documents = []
     try:
@@ -162,7 +164,12 @@ async def attachments(bot, items):
                 "media.discordapp.net",
             ) or not item.url.startswith("https://"):
                 raise Blocked("Discord 첨부만 처리할 수 있어.")
-            with tempfile.TemporaryFile(dir=bot.store.path.parent) as f:
+            with ExitStack() as local:
+                inline = bot.vertex is not None and ext in TYPES
+                stack = temp_files if inline else local
+                f = stack.enter_context(
+                    tempfile.TemporaryFile(dir=bot.store.path.parent)
+                )
                 async with bot.session.get(item.url, allow_redirects=False) as r:
                     r.raise_for_status()
                     async for block in r.content.iter_chunked(65536):
@@ -172,7 +179,16 @@ async def attachments(bot, items):
                 if f.tell() != item.size:
                     raise Blocked("다운로드가 완료되지 않았어.")
                 f.seek(0)
-                if ext in TYPES:
+                if inline:
+                    parts.append(
+                        {
+                            "inlineData": {
+                                "mimeType": TYPES[ext],
+                                "data": InlineFile(f, item.size),
+                            }
+                        }
+                    )
+                elif ext in TYPES:
                     file = await upload(bot, f, item.size, TYPES[ext])
                     remote.append(file["name"])
                     parts.append(
@@ -182,6 +198,7 @@ async def attachments(bot, items):
                     documents.append(await asyncio.to_thread(extract, f, ext))
         yield parts, "\n".join(documents)
     finally:
+        temp_files.close()
         for name in remote:
             if not re.fullmatch("files/[a-zA-Z0-9_-]+", name):
                 continue

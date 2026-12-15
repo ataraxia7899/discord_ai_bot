@@ -1,6 +1,28 @@
-# 춘식이 · 0.3.0
+# 춘식이 · 0.4.0
 
 Python 3.12 기반의 소규모 서버용 Discord AI 비서. 단일 프로세스와 영구 저장 가능한 SQLite 파일을 사용합니다. 외부 서비스 연결 및 DisHost 실환경 검증이 남아 있습니다.
+
+## DisHost에서 Vertex AI 연결하기
+
+`main`은 Vertex AI와 Gemini API를 모두 지원합니다. `AI_PROVIDER`를 설정하지 않으면 기존 Gemini API 방식이 유지됩니다. 전환 전 버전은 [Gemini-API 브랜치](https://github.com/ataraxia7899/discord_ai_bot/tree/Gemini-API)에 보관합니다.
+
+1. **프로젝트 확인** — Google Cloud 콘솔에서 크레딧이 있는 결제 계정에 연결된 프로젝트를 선택하세요. [Agent Platform Studio](https://console.cloud.google.com/agent-platform/studio/multimodal)에서 테스트한 프로젝트라면 그대로 사용하세요. [Vertex AI API](https://console.cloud.google.com/apis/library/aiplatform.googleapis.com)가 활성화되어 있어야 합니다.
+2. **봇 전용 계정 만들기** — 같은 프로젝트의 [IAM 및 관리자 → 서비스 계정](https://console.cloud.google.com/iam-admin/serviceaccounts)에서 서비스 계정 만들기를 선택하세요. 이름은 예를 들어 `chun-bot`으로 지정합니다. 프로젝트 역할은 `roles/aiplatform.user`(Agent Platform 사용자 또는 Vertex AI 사용자)를 선택하세요. 소유자나 편집자 권한은 필요하지 않습니다.
+3. **인증 파일 보관** — 새 서비스 계정 → 키 → 키 추가 → 새 키 만들기 → JSON을 선택하세요. 이 버전은 서비스 계정 JSON 파일을 읽고 단기 OAuth 액세스 토큰을 자동 갱신합니다. 조직에서 키 발급을 제한하면 정책을 해제하지 말고 관리자에게 문의하세요. 호스팅 업체가 비밀 파일을 안전하게 보관할 수 있을 때만 사용하세요.
+4. **파일 교체** — 봇을 정지하고 `data/`와 설정을 안전하게 백업하세요. `main`의 `bot.py`, `src/` 전체와 `requirements.txt`를 갱신합니다. 처음 설치할 때는 저장소 전체가 필요합니다. 기존 `.env`와 `data/`를 덮어쓰지 마세요. 사용자 메모, 일정, 예산과 미정산 내역은 같은 DB를 계속 사용합니다.
+5. **DisHost 설정** — `bot.py` 옆에 비공개 `secrets` 폴더를 만들고 서비스 계정 키를 `vertex.json`으로 업로드합니다. 외부에 공개되는 폴더는 피하고 가능하면 봇 계정만 읽을 수 있도록 설정하세요. 아래 두 항목을 호스팅 환경변수 또는 `.env`에 넣고 저장합니다.
+
+```dotenv
+AI_PROVIDER=vertex
+GOOGLE_APPLICATION_CREDENTIALS=secrets/vertex.json
+```
+
+기존 `DISCORD_TOKEN`, `OWNER_ID`, `GUILD_IDS`, `DATA_DIR`를 유지하세요. 키 파일 내용은 환경변수, GitHub, 채팅, 로그에 넣지 마세요. 프로젝트 ID는 JSON의 `project_id`에서 읽으며 리전은 `global`입니다. `GEMINI_API_KEY`는 Vertex AI 모드에서 사용하지 않습니다. 두 서비스 사이에서 자동으로 전환하지 않습니다.
+
+6. **검증** — 의존성이 설치되도록 재시작하고 `/버전`에서 `0.4.0 · DB v3 · Vertex AI`를 확인하세요. 소유자 계정의 `/점검`은 기본 모델에 고정된 테스트 문구로 `countTokens`를 호출합니다. 성공하면 `춘식아 안녕`을 한 번 보내 실제 생성을 확인하세요. 이 호출에는 비용이 발생할 수 있습니다. `/통계`와 `/사용량`은 두 연결 방식의 추정 비용을 합산합니다.
+7. **청구 확인** — [Google Cloud 결제 보고서](https://console.cloud.google.com/billing)에서 프로젝트와 사용 날짜를 선택하고 프로모션 크레딧 및 순비용을 확인하세요. 반영에 하루 이상 걸릴 수 있습니다. [개발자 혜택](https://developers.google.com/profile/help/benefits)의 적용 범위를 확인하고 별도로 예산 알림을 설정하세요. 크레딧 소진, 만료, 적용 제외 시 실제 청구가 발생할 수 있습니다. DisHost 외부에서 쓴 비용은 봇의 자체 한도에 포함되지 않습니다.
+
+문제가 있으면 401은 인증 파일, 403은 서비스 계정의 프로젝트 역할 및 API 활성화, 404는 모델과 리전, 429는 할당량을 확인하세요. Gemini API로 돌아가려면 `AI_PROVIDER=gemini`와 유효한 `GEMINI_API_KEY`를 설정하고 재시작하세요. 키 파일이 노출되면 즉시 Google Cloud에서 해당 키를 폐기하세요.
 
 ## 실행
 
@@ -20,7 +42,9 @@ python probe.py
 | 변수 | 설명 |
 | --- | --- |
 | DISCORD_TOKEN | 봇 토큰 |
-| GEMINI_API_KEY | 크레딧 적용 범위를 확인한 프로젝트의 API 키 |
+| AI_PROVIDER | gemini(기본값) 또는 vertex |
+| GEMINI_API_KEY | gemini 모드에서 필요한 API 키 |
+| GOOGLE_APPLICATION_CREDENTIALS | vertex 모드에서 필요한 서비스 계정 JSON 파일 경로 |
 | OWNER_ID | 소유자의 숫자 Discord ID |
 | GUILD_IDS | 허용할 서버 ID를 쉼표로 구분 |
 | DATA_DIR | 영구 저장 디렉터리. 기본 data |
@@ -32,7 +56,7 @@ python probe.py
 ## 사용
 
 - 춘식아 안녕, 춘식, @멘션 또는 답장으로 시작합니다. 같은 사람이 같은 채널에 60초 내 보낸 다음 메시지는 Flash-Lite가 후속 질문인지 판별합니다. 호출하지 않은 말도 이 구간에는 판별용으로 Gemini에 전송될 수 있습니다.
-- 일반 질문은 Hydrogen, 문장 첫머리가 '춘식아 네온으로 ' 또는 '춘식아 카본으로 '이면 해당 모델을 요청합니다. 실행 전에 [모델](https://ai.google.dev/gemini-api/docs/models)과 [요금](https://ai.google.dev/gemini-api/docs/pricing)을 확인하세요. 모델과 단가는 src/ai.py에 있습니다.
+- 일반 질문은 Hydrogen, 문장 첫머리가 '춘식아 네온으로 ' 또는 '춘식아 카본으로 '이면 해당 모델을 요청합니다. 실행 전에 [모델](https://ai.google.dev/gemini-api/docs/models)과 [요금](https://ai.google.dev/gemini-api/docs/pricing)을 확인하세요. 모델과 단가는 src/ai.py에 있습니다. Vertex AI는 [Global 표준 가격](https://cloud.google.com/model-garden/pricing)을 참고하세요.
 - /기억 에서 개인저장, 서버공유, 개인목록, 공용목록, 삭제를 선택합니다. 삭제 시 내용에 번호를 입력합니다. 개인 메모는 /질문 비공개 응답에만 사용하며 공용 메모는 같은 서버의 공개 답변에 활용합니다. 각 목록은 최신 20개까지 표시합니다.
 - /알림 은 지정한 분 뒤 같은 채널에 공개 알림을 보냅니다. /일정 에서 조회 및 취소할 수 있습니다. /선택 은 쉼표로 구분한 후보 중 하나를 고릅니다.
 - /상태 는 Discord 지연과 최대 RSS를 보여 줍니다. /사용량 은 서버 관리자에게 현재 서버 집계만, 소유자에게 전체 예산과 정산액을 보여 줍니다. /통계와 /패널도 같은 범위를 적용합니다. 이전 버전의 서버 미상 기록은 소유자 전체 집계에만 반영합니다.
@@ -48,7 +72,7 @@ python probe.py
 
 probe.py는 키 없이 임시 DB와 로컬 HTTP 서버를 사용합니다. 1·3·5개 요청을 보내며 Linux 프로세스 누적 최대 RSS를 측정합니다. Discord 게이트웨이와 실서비스 비용은 포함하지 않습니다. 실제 서버에서는 /상태와 호스팅 패널로 재검증하세요.
 
-## 0.3 운영 안내
+## 운영 안내
 
 - DB v3 테이블과 조회용 뷰는 프로그램 시작 시 자동 추가합니다. 업그레이드 전에 기존 DB를 안전한 곳에 복사하고, 서버를 한 번만 실행하세요.
 - 이미지·PDF는 외부 전송 전 요금과 이용 횟수를 먼저 확보합니다. 첨부 요청은 입력 131,072토큰을 기준으로 예약하며, 이미지·PDF 업로드 후 Google countTokens 결과와 시스템 지시문 여유분을 합쳐 초과하거나 확인에 실패하면 생성을 중단합니다. 텍스트만 첨부한 경우에는 로컬에서 입력 크기를 검사합니다. 소액만 남은 경우 짧은 첨부 요청도 보수적으로 거절될 수 있습니다.
@@ -76,7 +100,7 @@ probe.py는 키 없이 임시 DB와 로컬 HTTP 서버를 사용합니다. 1·3�
 
 - “춘식아 서울 날씨 찾아줘” 등은 Google 검색 도구를 사용합니다. URL은 Gemini URL Context로 분석합니다. 검색어·자료는 Google로 전송되며 로그인 전용 자료나 동영상 전체 자막을 보장하지 않습니다. 검색 출처가 없으면 실패로 표시합니다. 심층 조사는 “심층 조사”, “제대로 조사” 등으로 요청합니다. 검색 기반으로 출처 링크 2개 이상을 요구합니다. 동일 사용자·채널의 독립 검색은 제한적으로 캐시합니다.
 - “춘식아 그림 그려줘” 또는 이미지와 함께 “춘식아 사진 수정해줘”로 생성·편집합니다. 첨부한 파일이나 같은 채널에서 답장한 메시지의 파일을 분석합니다. 영상과 음성은 제외합니다.
-- JPG, PNG, WebP는 개당 10MiB, PDF와 문서는 20MiB, 한 요청에 최대 5개·30MiB입니다. 이미지와 PDF는 Files API로 업로드한 뒤 삭제를 요청합니다. 네트워크 장애 시 원격 파일이 남을 수 있습니다. 텍스트·코드·로그·CSV는 앞 24,000바이트, DOCX·PPTX·XLSX는 XML에서 최대 약 18,000자만 추출하며 렌더링, 수식 실행, OCR은 하지 않습니다. 전체 모델 입력이 60,000바이트를 넘으면 요청을 거절합니다.
+- JPG, PNG, WebP는 개당 10MiB, PDF와 문서는 20MiB, 한 요청에 최대 5개·30MiB입니다. Gemini API 모드에서는 이미지와 PDF를 Files API로 업로드한 뒤 삭제를 요청합니다. Vertex AI 모드에서는 서버 임시 파일을 나눠 읽어 토큰 계산과 생성 요청 본문에 각각 전송합니다. 별도 Cloud Storage 버킷은 필요하지 않습니다. 네트워크 장애 시 원격 파일이 남을 수 있습니다. 텍스트·코드·로그·CSV는 앞 24,000바이트, DOCX·PPTX·XLSX는 XML에서 최대 약 18,000자만 추출하며 렌더링, 수식 실행, OCR은 하지 않습니다. 전체 모델 입력이 60,000바이트를 넘으면 요청을 거절합니다.
 - /한도 기본값은 사용자별 그림 2회, 심층 조사 1회로 매일 KST 자정에 초기화됩니다. 각각 월 2달러 및 전체 예산의 85% 제한을 함께 적용합니다. 오류로 완료되지 않은 호출의 횟수는 복구하지만 확인 불가능한 비용은 보수적으로 유지합니다. 이미지 출력은 전체 출력에 이미지 단가를 적용하고 검색은 무료분을 빼지 않고 쿼리당 0.014달러로 추산합니다. 도구 및 대용량 파일의 실제 비용은 예상액을 초과할 수 있습니다.
 
 ### 로컬 기능과 관리
@@ -103,8 +127,8 @@ python restore.py data/backups/YYYYMMDD.aes data/chun.sqlite data/restored.sqlit
 
 ### 첫 실행 확인
 
-소유자의 /점검 명령으로 현재 채널의 누락 권한과 Google 모델 메타데이터 접근 결과를 확인합니다. HTTP 200만으로 유료 생성이나 크레딧 적용이 검증되지는 않습니다. /사용량을 확인한 뒤 짧은 테스트 질문으로 실제 결과를 비교하세요. /일정수정은 현재 채널에서 본인이 등록한 알림만 바꿉니다.
+소유자의 /점검 명령은 채널 누락 권한과 선택한 서비스의 접근 상태를 표시합니다. Gemini API는 모델 메타데이터를 조회하고 Vertex AI는 기본 모델의 토큰 계산을 확인합니다. HTTP 200만으로 유료 생성이나 크레딧 적용이 검증되지는 않습니다. /사용량을 확인한 뒤 짧은 테스트 질문으로 실제 결과를 비교하세요. /일정수정은 현재 채널에서 본인이 등록한 알림만 바꿉니다.
 
-생성 요청이 거절되면 콘솔의 `[Gemini]` 줄에서 모델, 호출 방식, HTTP 상태 코드를 확인하세요. HTTP 402는 결제 거절로 처리하며 해당 요청을 재시도하지 않고 예약액을 해제합니다. [AI Studio 결제](https://aistudio.google.com/billing)에서 API 키가 속한 프로젝트의 결제 방식을 확인하세요. [Google 선불 결제 안내](https://aistudio.google.com/docs/billing#cloud-credits-prepay)에 따르면 선불 잔액이 0이면 적용 가능한 Cloud 크레딧이 있어도 사용이 중단됩니다. 5xx처럼 과금 여부가 불확실한 요청은 미정산으로 남습니다. 기존 미정산 금액은 실제 청구 여부를 확인한 뒤에만 정산하세요.
+생성 요청이 거절되면 콘솔의 `[Gemini]` 또는 `[Vertex AI]` 줄에서 모델, 호출 방식, HTTP 상태 코드를 확인하세요. Gemini API에서 HTTP 402는 결제 거절로 처리하며 해당 요청을 재시도하지 않고 예약액을 해제합니다. [AI Studio 결제](https://aistudio.google.com/billing)에서 API 키가 속한 프로젝트의 결제 방식을 확인하세요. [Google 선불 결제 안내](https://aistudio.google.com/docs/billing#cloud-credits-prepay)에 따르면 선불 잔액이 0이면 적용 가능한 Cloud 크레딧이 있어도 사용이 중단됩니다. 5xx처럼 과금 여부가 불확실한 요청은 미정산으로 남습니다. 기존 미정산 금액은 실제 청구 여부를 확인한 뒤에만 정산하세요.
 
 비공개 /질문의 장기 맥락을 위해 저장된 본인의 질문 24개가 쌓이면 그중 앞 16개를 Flash-Lite로 압축합니다. 요약은 가장 오래된 원문 기준 30일 뒤 만료되며 /기억관리 초기화 시 함께 삭제합니다. 요약 비용은 전체 예산에 포함됩니다. /기능 memory 비활성화로 자동 기억과 요약을 끌 수 있습니다.

@@ -233,3 +233,9 @@ backups/
 __pycache__/
 .ruff_cache/
 *.pyc
+
+# 서비스 계정 인증 파일
+secrets/
+*.json
+*.pem
+*.p12

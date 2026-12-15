@@ -12,6 +12,7 @@ import aiohttp
 from .privacy import clean as clean
 from .privacy import confidential
 from .store import Blocked, now
+from .vertex import InlineBody
 
 # 100만 토큰당 달러. 비용은 마이크로달러 단위로 올림
 RATES = {
@@ -121,9 +122,27 @@ def decode(candidate, meta, image, images, search, feature):
 
 
 class Gemini:
-    def __init__(self, store, session, key):
+    def __init__(self, store, session, key, *, vertex=None):
         self.store, self.session, self.key = store, session, key
+        self.vertex = vertex
+        self.base = (
+            vertex.base
+            if vertex
+            else "https://generativelanguage.googleapis.com/v1beta/models"
+        )
         self.slots = asyncio.Semaphore(5)
+
+    async def headers(self):
+        if self.vertex:
+            return await self.vertex.headers()
+        return {"x-goog-api-key": self.key}
+
+    def body(self, data):
+        if self.vertex and any(
+            "inlineData" in part for c in data["contents"] for part in c["parts"]
+        ):
+            return {"data": InlineBody(data)}
+        return {"json": data}
 
     async def generate(
         self,
@@ -179,11 +198,14 @@ class Gemini:
                             raise Blocked(
                                 "첨부 입력 토큰 한도를 초과했어. 문서를 나눠서 요청해줘."
                             )
-                    if large:
-                        await asyncio.to_thread(self.store.verify_hold, key)
+                    headers = await self.headers()
+                    if large or self.vertex:
+                        await asyncio.to_thread(
+                            self.store.verify_hold, key, attachments=large
+                        )
                     # 전송 이후 비용을 모르면 예약액을 유지한다.
                     amount = None
-                    result = await self.request(model, data, progress)
+                    result = await self.request(model, data, progress, headers=headers)
                     usage = result.get("usageMetadata", {})
                     inputs, total = (
                         usage.get("promptTokenCount"),
@@ -212,7 +234,8 @@ class Gemini:
                     except ValueError:
                         status = "UNKNOWN"
                     logging.warning(
-                        "[Gemini] %s · %s · HTTP %d %s",
+                        "[%s] %s · %s · HTTP %d %s",
+                        "Vertex AI" if self.vertex else "Gemini",
                         model,
                         "streamGenerateContent" if progress else "generateContent",
                         exc.status,
@@ -220,6 +243,17 @@ class Gemini:
                     )
                     if exc.status in (400, 401, 402, 403, 404, 429):
                         amount = 0
+                    if self.vertex and (
+                        exc.status in (401, 402, 403)
+                        or (exc.status == 404 and model != DEFAULT)
+                    ):
+                        tip = {
+                            401: "서비스 계정 인증을 확인해 줘.",
+                            402: "Google Cloud 결제 상태를 확인해 줘.",
+                            403: "프로젝트 API 활성화와 서비스 계정 권한을 확인해 줘.",
+                            404: "global 리전의 모델 제공 여부를 확인해 줘.",
+                        }[exc.status]
+                        raise Blocked(f"Vertex AI HTTP {exc.status} · {tip}") from None
                     if exc.status == 402:
                         raise Blocked(
                             "Gemini가 결제 문제로 요청을 거절했어(HTTP 402). "
@@ -253,9 +287,9 @@ class Gemini:
 
     async def count_tokens(self, model, contents):
         async with self.session.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:countTokens",
-            headers={"x-goog-api-key": self.key},
-            json={"contents": contents},
+            f"{self.base}/{model}:countTokens",
+            headers=await self.headers(),
+            **self.body({"contents": contents}),
             allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=30),
         ) as r:
@@ -265,15 +299,12 @@ class Gemini:
                 raise Blocked("토큰 수를 확인하지 못해서 생성을 중단했어.")
             return count
 
-    async def request(self, model, data, progress):
+    async def request(self, model, data, progress, *, headers=None):
         method = "streamGenerateContent?alt=sse" if progress else "generateContent"
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{method}"
-        )
         async with self.session.post(
-            url,
-            headers={"x-goog-api-key": self.key},
-            json=data,
+            f"{self.base}/{model}:{method}",
+            headers=headers or await self.headers(),
+            **self.body(data),
             allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=120),
         ) as r:

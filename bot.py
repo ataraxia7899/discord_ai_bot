@@ -24,6 +24,7 @@ from src.dialogue import respond, sensitive
 from src.memory import private_context
 from src.privacy import confidential
 from src.store import UNIT, Blocked, Store, now
+from src.vertex import Vertex
 
 ROOT = Path(__file__).resolve().parent
 
@@ -58,7 +59,7 @@ class Commands(app_commands.CommandTree):
 
 
 class Chun(discord.Client):
-    def __init__(self, owner, guilds, store, key):
+    def __init__(self, owner, guilds, store, key, *, vertex=None):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
         intents.members = os.getenv("TRACK_LEAVES") == "1"
@@ -70,6 +71,8 @@ class Chun(discord.Client):
             allowed_mentions=discord.AllowedMentions.none(),
         )
         self.owner, self.allowed, self.store, self.key = owner, guilds, store, key
+        self.vertex = vertex
+        self.provider = "Vertex AI" if vertex else "Gemini API"
         self.tree = Commands(self)
         self.system = personality()
         self.latest = OrderedDict()
@@ -119,7 +122,7 @@ class Chun(discord.Client):
     async def setup_hook(self):
         bound_workers()
         self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=6))
-        self.ai = Gemini(self.store, self.session, self.key)
+        self.ai = Gemini(self.store, self.session, self.key, vertex=self.vertex)
         self.ai.slots = asyncio.Semaphore(self.settings["concurrency"])
         self.remind.start()
         self.housekeeping.start()
@@ -128,9 +131,13 @@ class Chun(discord.Client):
         for g in self.guilds:
             if g.id in self.allowed:
                 self.tree.copy_global_to(guild=g)
-                await self.tree.sync(guild=g)
-        logging.info("춘식이 연결 완료")
-        await self.notify("춘식이 연결 완료 · 0.3.0")
+                synced = await self.tree.sync(guild=g)
+                logging.getLogger("discord.chun").info(
+                    "춘식이 · %s · 슬래시 명령어 %d개 동기화",
+                    self.provider,
+                    len(synced),
+                )
+        await self.notify(f"춘식이 연결 완료 · 0.4.0 · {self.provider}")
 
     async def close(self):
         self.housekeeping.cancel()
@@ -519,18 +526,28 @@ def main():
     from dotenv import load_dotenv
 
     load_dotenv(ROOT / ".env", override=False, encoding="utf-8-sig")
-    required = ("DISCORD_TOKEN", "GEMINI_API_KEY", "OWNER_ID", "GUILD_IDS")
+    provider = os.getenv("AI_PROVIDER", "gemini").strip().lower()
+    if provider not in ("gemini", "vertex"):
+        raise SystemExit("AI_PROVIDER 값은 gemini 또는 vertex여야 합니다.")
+    auth_var = (
+        "GOOGLE_APPLICATION_CREDENTIALS" if provider == "vertex" else "GEMINI_API_KEY"
+    )
+    required = ("DISCORD_TOKEN", auth_var, "OWNER_ID", "GUILD_IDS")
     missing = [k for k in required if not os.getenv(k, "").strip()]
     if missing:
         raise SystemExit("누락 또는 빈 값 — " + ", ".join(missing))
 
+    vertex = None
+    if provider == "vertex":
+        vertex = Vertex.load(ROOT / os.environ[auth_var].strip())
     path = Path(os.getenv("DATA_DIR", "data"))
     path.mkdir(parents=True, exist_ok=True)
     bot = Chun(
         int(os.environ["OWNER_ID"]),
         {int(x) for x in os.environ["GUILD_IDS"].split(",")},
         Store(path / "chun.sqlite"),
-        os.environ["GEMINI_API_KEY"],
+        "" if vertex else os.environ["GEMINI_API_KEY"],
+        vertex=vertex,
     )
     bot.run(os.environ["DISCORD_TOKEN"])
 

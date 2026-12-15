@@ -11,7 +11,7 @@ from discord import app_commands
 from .ai import LITE, clean
 from .backup import backup
 from .dialogue import sensitive
-from .store import UNIT, now
+from .store import UNIT, Blocked, now
 
 
 async def respond(i, text):
@@ -324,7 +324,7 @@ def register_extra(bot):
 
     @cmd(name="버전", description="현재 실행 버전")
     async def version(i: discord.Interaction):
-        await respond(i, "춘식이 0.3.0 · DB v3")
+        await respond(i, f"춘식이 0.4.0 · DB v3 · {bot.provider}")
 
     @cmd(name="패널", description="예산과 운영 상태 확인 및 제어")
     async def panel(i: discord.Interaction):
@@ -385,6 +385,27 @@ def register_extra(bot):
         ]
         missing = [k for k in permissions if not getattr(i.app_permissions, k, False)]
         report = ["현재 채널 누락 권한 · " + (", ".join(missing) or "없음")]
+        report.append("연결 방식 · " + bot.provider)
+        if bot.vertex:
+            from .ai import DEFAULT
+
+            model = await asyncio.to_thread(bot.store.setting, "model", DEFAULT)
+            try:
+                await bot.ai.count_tokens(
+                    model, [{"role": "user", "parts": [{"text": "test"}]}]
+                )
+                report.append(f"{model} · global · countTokens 성공")
+            except Blocked as exc:
+                report.append(str(exc))
+            except Exception as exc:
+                code = getattr(exc, "status", None)
+                report.append(
+                    f"{model} · " + (f"HTTP {code}" if code else type(exc).__name__)
+                )
+            report.append(
+                "기본 모델의 토큰 계산만 시도했어. 답변 생성과 크레딧 차감은 별도 확인이 필요해."
+            )
+            return await respond(i, "\n".join(report))
         for model in RATES:
             try:
                 async with bot.session.get(

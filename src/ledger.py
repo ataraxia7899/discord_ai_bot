@@ -179,7 +179,7 @@ class Ledger:
                 (key, row[0], amount, int(time())),
             )
 
-    def verify_hold(self, key):
+    def verify_hold(self, key, *, attachments=True):
         with self.connect() as db:
             row = db.execute(
                 """SELECT month,day,feature,guild,uid FROM costs JOIN calls USING(request)
@@ -204,8 +204,8 @@ class Ledger:
                 ):
                     raise Blocked("기능별 한도 또는 예산이 변경됐어.")
             changed = db.execute(
-                "SELECT 1 FROM settings WHERE k IN (?, 'off:analysis') AND v='1'",
-                ("off:" + feature,),
+                "SELECT 1 FROM settings WHERE k IN (?, ?) AND v='1'",
+                ("off:" + feature, "off:analysis" if attachments else None),
             ).fetchone()
             banned = db.execute(
                 "SELECT 1 FROM bans WHERE g=? AND u=?", (guild, uid)
