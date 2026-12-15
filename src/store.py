@@ -1,23 +1,17 @@
-import calendar
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import time
 
-KST = timezone(timedelta(hours=9))
-UNIT = 1_000_000  # USD 백만분의 일
+from .ledger import KST as KST
+from .ledger import UNIT as UNIT
+from .ledger import Blocked as Blocked
+from .ledger import Ledger
+from .ledger import now as now
+from .privacy import confidential, device_slot
 
 
-def now():
-    return datetime.now(KST)
-
-
-class Blocked(Exception):
-    pass
-
-
-class Store:
+class Store(Ledger):
     def __init__(self, path):
         self.path = Path(path)
         with self.connect() as db:
@@ -57,79 +51,18 @@ class Store:
         with self.connect() as db:
             return db.execute(sql, args).fetchall()
 
-    def stats(self, db, month):
-        limit, paused = db.execute("SELECT budget,paused FROM config").fetchone()
-        total, held = db.execute(
-            "SELECT coalesce(sum(amount),0),coalesce(sum(amount*pending),0) FROM costs WHERE month=?",
-            (month,),
-        ).fetchone()
-        return limit, paused, total, held
-
-    def report(self, month=None):
-        with self.connect() as db:
-            return self.stats(db, month or now().strftime("%Y-%m"))
-
-    def reserve(self, key, uid, model, amount, feature="chat"):
-        with self.connect() as db:
-            day = now().date().isoformat()
-            month = day[:7]
-
-            def setting(k, default):
-                row = db.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
-                return row[0] if row else default
-
-            if setting("off:" + feature, "0") == "1":
-                raise Blocked("관리자가 이 기능을 꺼 뒀어.")
-            if feature in ("image", "research"):
-                used, count = db.execute(
-                    """SELECT coalesce(sum(amount),0),coalesce(sum(day=? AND uid=? AND success!=0),0)
-                FROM costs JOIN calls USING(request) WHERE feature=? AND month=?""",
-                    (day, uid, feature, month),
-                ).fetchone()
-                if count >= int(
-                    setting("daily:" + feature, 2 if feature == "image" else 1)
-                ):
-                    raise Blocked(
-                        "오늘 이용 횟수를 다 썼어. 한국 시간 자정에 다시 가능해."
-                    )
-                if used + amount > int(setting("cap:" + feature, 2 * UNIT)):
-                    raise Blocked("이번 달 기능별 예산이 부족해.")
-            limit, paused, total, _ = self.stats(db, month)
-            if paused or amount <= 0 or (total + amount) * 100 > limit * 95:
-                raise Blocked("유료 요청이 중지됐거나 남은 예산이 부족해.")
-            if (
-                feature in ("image", "research")
-                or model in {"gemini-4-carbon", "gemini-4-neon"}
-            ) and (total + amount) * 100 > limit * 85:
-                raise Blocked("예산 85% 보호 기준으로 고비용 모델이 제한됐어.")
-            try:
-                db.execute(
-                    "INSERT INTO costs VALUES(?,?,?,?,?,1,?)",
-                    (key, month, uid, model, amount, int(time())),
-                )
-                db.execute("INSERT INTO calls VALUES(?,?,?,-1,0)", (key, feature, day))
-            except sqlite3.IntegrityError:
-                raise Blocked("이미 처리한 요청이야.") from None
-
-    def settle(self, key, amount):
-        with self.connect() as db:
-            if (
-                amount < 0
-                or db.execute(
-                    "UPDATE costs SET amount=?,pending=0 WHERE request=? AND pending=1",
-                    (amount, key),
-                ).rowcount
-                != 1
-            ):
-                raise ValueError("invalid settlement")
-
     def memories(self, guild, uid, shared):
-        return self.query(
-            "SELECT id,body FROM memory WHERE guild=? AND shared=? AND (shared=1 OR uid=?) ORDER BY id DESC LIMIT 20",
+        rows = self.query(
+            "SELECT id,body FROM live_memory WHERE guild=? AND shared=? AND (shared=1 OR uid=?) ORDER BY id DESC LIMIT 20",
             guild,
             int(shared),
             uid,
         )
+
+        return [
+            (idx, "[민감정보 숨김]" if confidential(text) else text)
+            for idx, text in rows
+        ]
 
     def delete(self, guild, uid, entry, admin):
         return self.query(
@@ -147,33 +80,33 @@ class Store:
     def put(self, k, v):
         self.query("INSERT OR REPLACE INTO settings VALUES(?,?)", k, str(v))
 
-    def report_text(self, month, user=None):
-        with self.connect() as db:
-            limit, paused, total, held = self.stats(db, month)
-            group = db.execute(
-                """SELECT feature,model,count(*),sum(amount),sum(success=0),avg(ms)
-            FROM costs JOIN calls USING(request) WHERE month=? AND (? IS NULL OR uid=?)
-            GROUP BY feature,model ORDER BY sum(amount) DESC""",
-                (month, user, user),
-            ).fetchall()
-        today = now()
-        forecast = (
-            total * calendar.monthrange(today.year, today.month)[1] / today.day
-            if month == today.strftime("%Y-%m")
-            else total
-        )
-        lines = [
-            f"**{month} · 전체 예산 ${limit / UNIT:.2f}**",
-            f"누적 ${total / UNIT:.4f} (미정산 ${held / UNIT:.4f} 포함) · 월말 예상 ${forecast / UNIT:.2f}",
-        ]
-        for feature, model, n, amount, fail, ms in group:
-            lines.append(
-                f"{feature} · {model} · {n}회 · ${amount / UNIT:.4f} · 실패 {fail} · 평균 {ms:.0f}ms"
-            )
-        return "\n".join(lines)[:1900]
-
     def remember(self, g, u, body, shared=False, kind="manual", days=0):
+        if confidential(body):
+            raise Blocked("민감한 정보는 저장할 수 없어.")
         with self.connect() as db:
+            if kind.startswith("device:") and not shared:
+                rows = db.execute(
+                    """SELECT id,body FROM live_memory JOIN expiry USING(id)
+                WHERE guild=? AND uid=? AND shared=0 AND kind IN (?, 'auto') ORDER BY id DESC""",
+                    (g, u, kind),
+                ).fetchall()
+                matching = [
+                    (idx, old_body)
+                    for idx, old_body in rows
+                    if device_slot(old_body) == kind
+                ]
+                if matching:
+                    idx, previous = matching[0]
+                    if previous != body:
+                        db.execute("UPDATE memory SET body=? WHERE id=?", (body, idx))
+                    db.execute(
+                        "UPDATE expiry SET kind=?,until_ts=0 WHERE id=?", (kind, idx)
+                    )
+                    db.executemany(
+                        "DELETE FROM memory WHERE id=?",
+                        [(old_id,) for old_id, _ in matching[1:]],
+                    )
+                    return idx
             old = db.execute(
                 "SELECT id FROM memory WHERE guild=? AND uid=? AND body=? AND shared=?",
                 (g, u, body, shared),
@@ -208,6 +141,10 @@ class Store:
         stamp = int(time())
         with self.connect() as db:
             db.execute("DELETE FROM digest WHERE expires<=?", (stamp,))
+            db.execute(
+                "DELETE FROM reminders WHERE id IN (SELECT id FROM alarm_retry WHERE attempts>=6 AND next_try<?)",
+                (stamp - 7 * 86400,),
+            )
             db.execute("DELETE FROM turns WHERE stamp<?", (stamp - 30 * 86400,))
             db.execute(
                 "UPDATE costs SET uid=0 WHERE created<? AND uid!=0",
@@ -239,8 +176,41 @@ class Store:
                 db.execute("INSERT INTO repeats VALUES(?,?)", (idx, period))
             return idx
 
-    def delivered(self, idx):
+    def due(self):
+        stamp = int(time())
+        return self.query(
+            """SELECT r.* FROM reminders r LEFT JOIN alarm_retry a USING(id)
+            WHERE stamp<=? AND coalesce(next_try,0)<=? AND coalesce(attempts,0)<6
+            ORDER BY coalesce(attempts,0),stamp,id LIMIT 10""",
+            stamp,
+            stamp,
+        )
+
+    def defer_alarm(self, idx, stamp):
         with self.connect() as db:
+            row = db.execute(
+                """SELECT coalesce(attempts,0) FROM reminders LEFT JOIN alarm_retry USING(id)
+                WHERE id=? AND stamp=?""",
+                (idx, stamp),
+            ).fetchone()
+            if not row:
+                return
+            tries = row[0] + 1
+            db.execute(
+                "INSERT OR REPLACE INTO alarm_retry VALUES(?,?,?)",
+                (idx, tries, int(time()) + 60 * 2 ** (tries - 1)),
+            )
+            return tries
+
+    def delivered(self, idx, expected=None):
+        with self.connect() as db:
+            if (
+                expected is not None
+                and not db.execute(
+                    "SELECT 1 FROM reminders WHERE id=? AND stamp=?", (idx, expected)
+                ).fetchone()
+            ):
+                return
             row = db.execute(
                 "SELECT period,stamp FROM repeats JOIN reminders USING(id) WHERE id=?",
                 (idx,),

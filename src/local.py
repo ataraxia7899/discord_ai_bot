@@ -116,14 +116,23 @@ def alarm(text):
 
 
 def route(text):
+    # 비용이 큰 작업은 직접적인 요청 표현만 인정한다.
+    t = strip_call(text).strip(" .!?~ㅋㅎ")
     if re.search(
-        r"(?:그림|이미지|사진).{0,25}(?:그려|만들|생성|편집|수정)|그려줘", text
+        r"(?:하지|지는|진|지)\s*(?:마|말|않)|말고|말구|없이|금지|안\s*해|필요\s*없|않고",
+        t,
     ):
-        return "image"
-    if re.search(r"심층\s*조사|제대로 조사|깊이 조사", text):
-        return "research"
-    if re.search(r"검색하지|검색 없이", text):
         return "chat"
+    if re.search(
+        r"그려\s*(?:줘|줄래|주세요|봐|주라|주실래요)$|(?:그림|이미지|사진|일러스트|이모지|짤).{0,40}?(?:만들어|생성해|편집해|수정해|바꿔|그려)\s*(?:줘|줄래|주세요|주라|봐|주실래요)?$",
+        t,
+    ) or re.fullmatch(r"(?:그림|이미지|사진)\s*(?:생성|편집|수정)", t):
+        return "image"
+    if re.search(
+        r"(?:심층\s*조사|제대로\s*조사|깊이\s*조사)(?:해\s*(?:줘|주세요|봐|줄래|주라)?|\s*부탁해)?$",
+        t,
+    ):
+        return "research"
     if "https://" in text or "http://" in text:
         return "url"
     if re.search(

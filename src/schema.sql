@@ -13,5 +13,15 @@ CREATE TABLE IF NOT EXISTS repeats(id INTEGER PRIMARY KEY REFERENCES reminders(i
 CREATE TABLE IF NOT EXISTS erasures(id INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER);
 CREATE TRIGGER IF NOT EXISTS forgot AFTER DELETE ON memory BEGIN INSERT INTO erasures(stamp) VALUES(unixepoch()); END;
 CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE ON memory BEGIN INSERT INTO erasures(stamp) VALUES(unixepoch()); END;
-PRAGMA user_version=2;
+CREATE TABLE IF NOT EXISTS billing_scope(request TEXT PRIMARY KEY REFERENCES costs(request),guild INTEGER);
+CREATE INDEX IF NOT EXISTS guild_usage ON billing_scope(guild);
+CREATE TABLE IF NOT EXISTS cost_overrun(request TEXT PRIMARY KEY,estimated INTEGER,actual INTEGER);
+CREATE TABLE IF NOT EXISTS reconciliation(request TEXT PRIMARY KEY, held INTEGER,actual INTEGER,stamp INTEGER);
+CREATE TABLE IF NOT EXISTS alarm_retry(id INTEGER PRIMARY KEY REFERENCES reminders(id) ON DELETE CASCADE,attempts INTEGER,next_try INTEGER);
+CREATE TRIGGER IF NOT EXISTS rescheduled AFTER UPDATE OF stamp,body ON reminders BEGIN DELETE FROM alarm_retry WHERE id=new.id; END;
+CREATE VIEW IF NOT EXISTS live_memory AS SELECT m.* FROM memory m LEFT JOIN expiry e USING(id) WHERE coalesce(e.until_ts,0)=0 OR e.until_ts>unixepoch();
+CREATE TRIGGER IF NOT EXISTS manual_memory AFTER UPDATE OF body ON memory BEGIN
+    UPDATE expiry SET kind='manual',until_ts=0 WHERE id=new.id;
+END;
+PRAGMA user_version=3;
 COMMIT;

@@ -11,17 +11,9 @@ from .ai import DEFAULT, IMAGE, called, clean
 from .files import attachments
 from .local import alarm, route, simple, strip_call, ttl
 from .memory import adapt, consolidate
+from .privacy import confidential, device_slot
+from .privacy import sensitive as sensitive
 from .store import Blocked
-
-
-def sensitive(t):
-    return clean(t) != t or bool(
-        re.search(
-            r"비밀|비번|카드번호|계좌|인증|주민|토큰|[0-9]{6}|010[- ]|@|https?://",
-            t,
-            re.I,
-        )
-    )
 
 
 def chunks(text):
@@ -137,30 +129,26 @@ async def local(bot, m):
             "존댓말로|반말로|짧게 대답|자세히 대답|장난 (?:치지|금지)", t
         )[0]
         await asyncio.to_thread(bot.store.put, f"style:{g}:{u}", style)
-    if (
-        len(t) <= 80
-        and not sensitive(t)
-        and re.match("^(?:나는|내가|내 )", t)
-        and re.search("취미|좋아해|사용해|쓰고 있어|개발 중|프로젝트|선호해", t)
-        and not re.search(r"[?ㅋ]|기억하지", t)
-    ):
-        if await asyncio.to_thread(bot.store.setting, "off:memory") != "1":
-            project = "프로젝트" in t or "개발 중" in t
-            await asyncio.to_thread(
-                bot.store.remember,
-                g,
-                u,
-                t,
-                False,
-                "project" if project else "auto",
-                180 if project else 0,
-            )
+    if len(t) > 80 or sensitive(t) or re.search(r"[?？ㅋ]|기억하지", t):
+        return
+    kind = device_slot(t)
+    if not kind and re.match("^(?:나는|내가|내 )", t):
+        if re.search("개발 중|프로젝트", t):
+            kind = "project"
+        elif re.search("취미|좋아해|선호해", t):
+            kind = "auto"
+    if kind:
+        await asyncio.to_thread(
+            bot.store.remember, g, u, t, False, kind, 180 if kind == "project" else 0
+        )
 
 
 async def respond(bot, m, key, ref, previous, request, force):
     uid, g = m.author.id, m.guild.id
     req = request or m.id
     text = m.content
+    if confidential(text):
+        raise Blocked("인증정보나 개인정보가 포함된 요청은 저장하거나 전송하지 않아.")
     if not request:
         result = await local(bot, m)
         if result:
@@ -260,13 +248,12 @@ async def respond(bot, m, key, ref, previous, request, force):
                     )
                 if mode in ("research", "image"):
                     await stack.enter_async_context(bot.heavy[mode])
-                files = []
+                uploads = None
                 if items:
                     await stack.enter_async_context(bot.heavy["analysis"])
-                    files, docs = await stack.enter_async_context(
-                        attachments(bot, items)
-                    )
-                    context += "\n첨부 자료: " + docs
+                    if (g, uid) in bot.banned or g not in bot.allowed or bot.pressure():
+                        raise Blocked("현재 첨부 처리를 시작할 수 없어.")
+                    uploads = attachments(bot, items)
                 system = bot.system
                 if mode == "research":
                     system += "\n공식 자료와 독립적인 여러 출처를 비교해 날짜, 근거, 한계와 결론을 정리해."
@@ -280,7 +267,8 @@ async def respond(bot, m, key, ref, previous, request, force):
                     text,
                     model,
                     feature=mode,
-                    files=files,
+                    uploads=uploads,
+                    guild=g,
                     limit=4096 if mode in ("research", "image") else 2048,
                     progress=progress if mode == "chat" else None,
                     images=images,
@@ -315,6 +303,7 @@ async def respond(bot, m, key, ref, previous, request, force):
     if (
         not sensitive(text)
         and "기억하지" not in text
+        and not device_slot(strip_call(text))
         and not items
         and await asyncio.to_thread(bot.store.setting, "off:memory") != "1"
     ):

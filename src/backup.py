@@ -15,7 +15,10 @@ from .store import Blocked, Store, now
 
 
 def secret():
-    key = base64.urlsafe_b64decode(os.environ["BACKUP_ENCRYPTION_KEY"])
+    encoded = os.environ["BACKUP_ENCRYPTION_KEY"].strip().encode("ascii")
+    key = base64.b64decode(
+        encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+    )
     if len(key) != 32:
         raise ValueError("32-byte key required")
     return key

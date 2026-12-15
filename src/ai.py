@@ -3,9 +3,12 @@ import base64
 import json
 import re
 import time
+from contextlib import AsyncExitStack
 
 import aiohttp
 
+from .privacy import clean as clean
+from .privacy import confidential
 from .store import Blocked, now
 
 # 100만 토큰당 달러. 비용은 마이크로달러 단위로 올림
@@ -35,13 +38,84 @@ def called(text, bot_id):
     )
 
 
-def clean(text):
-    return re.sub(
-        r"AIza[\w-]{30,}|(?:[\w-]{23,}\.[\w-]{6}\.[\w-]{20,})|\d{6}-[1-4]\d{6}|(?:비밀번호|인증번호|api[_ ]?key|password|token)\s*[:=]\s*\S+",
-        "[가림]",
-        text,
-        flags=re.IGNORECASE,
+FILE_TOKENS = 131072
+QUERY_FEE = 14000
+
+
+def estimate(model, prompt, question, limit, large, feature):
+    inputs = (
+        FILE_TOKENS if large else len(prompt.encode()) + len(question.encode()) + 512
     )
+    # 외부 도구 입력은 요청 전 정확한 길이를 알 수 없어 추가 여유분을 둔다.
+    extra = {"url": 1048576, "search": 65536, "research": 131072}.get(feature, 0)
+    queries = {"search": 12, "research": 24}.get(feature, 0)
+    return cost(model, inputs + extra, limit) + queries * QUERY_FEE
+
+
+def payload(model, prompt, question, limit, files, feature):
+    config = {"maxOutputTokens": limit}
+    data = {
+        "contents": [{"role": "user", "parts": [{"text": question}, *files]}],
+        "generationConfig": config,
+    }
+    if model == IMAGE:
+        config.update(responseModalities=["IMAGE"], imageConfig={"imageSize": "1K"})
+    else:
+        config["thinkingConfig"] = {
+            "thinkingLevel": "MINIMAL"
+            if model == LITE
+            else "MEDIUM"
+            if feature in ("research", "analysis")
+            else "LOW"
+        }
+        data["systemInstruction"] = {"parts": [{"text": prompt}]}
+    if feature in ("search", "research", "url"):
+        data["tools"] = [{"urlContext" if feature == "url" else "googleSearch": {}}]
+    return data
+
+
+def decode(candidate, meta, image, images, search, feature):
+    parts = candidate.get("content", {}).get("parts", [])
+    answer = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if image:
+        for p in parts:
+            blob = p.get("inlineData", {})
+            if blob.get("mimeType") in (
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+            ):
+                images.append(
+                    (
+                        blob["mimeType"].split("/")[1],
+                        base64.b64decode(blob["data"], validate=True),
+                    )
+                )
+                break
+        if not images:
+            raise Blocked("이미지 생성에 실패했어. 횟수는 돌려줄게.")
+        answer = answer or "완성했어!"
+    if not answer:
+        raise Blocked("답변을 만들지 못했어. 질문을 바꿔서 다시 물어봐.")
+    if search:
+        links = []
+        for entry in meta.get("groundingChunks", []):
+            web = entry.get("web", {})
+            if web.get("uri", "").startswith("https://"):
+                links.append(web["uri"])
+        for item in candidate.get("urlContextMetadata", {}).get("urlMetadata", []):
+            if item.get("urlRetrievalStatus") == "URL_RETRIEVAL_STATUS_SUCCESS":
+                links.append(item["retrievedUrl"])
+        if feature == "research" and len(set(links)) < 2:
+            raise Blocked("교차 검증할 출처를 충분히 확보하지 못했어.")
+        if not links:
+            raise Blocked(
+                "확인할 수 있는 출처를 받지 못했어. 최신 정보로 단정하기 어려워."
+            )
+        answer += "\n\n**참고 자료**\n" + "\n".join(
+            f"<{url}>" for url in list(dict.fromkeys(links))[:5]
+        )
+    return answer
 
 
 class Gemini:
@@ -62,57 +136,51 @@ class Gemini:
         files=(),
         progress=None,
         images=None,
+        guild=None,
+        uploads=None,
     ):
-        size = len(prompt.encode()) + len(question.encode())
-        if size > 60000:
-            raise Blocked("한 번에 보낼 내용이 너무 길어. 나눠서 보내줘.")
+        if confidential(question):
+            raise Blocked("인증정보나 개인정보를 제거하고 다시 요청해줘.")
         search = feature in ("search", "research", "url")
         image = model == IMAGE
-        key = str(req)
-        # 재시도는 서버에서 요청 거절이 확인된 경우만 허용
-        for attempt in range(4):
-            config = {"maxOutputTokens": limit}
-            data = {
-                "contents": [{"role": "user", "parts": [{"text": question}, *files]}],
-                "generationConfig": config,
-            }
-            if image:
-                config["responseModalities"] = ["IMAGE"]
-                config["imageConfig"] = {"imageSize": "1K"}
-            else:
-                config["thinkingConfig"] = {
-                    "thinkingLevel": "MINIMAL"
-                    if model == LITE
-                    else "MEDIUM"
-                    if feature in ("research", "analysis")
-                    else "LOW"
-                }
-                data["systemInstruction"] = {"parts": [{"text": prompt}]}
-            if search:
-                data["tools"] = (
-                    [{"urlContext": {}}] if feature == "url" else [{"googleSearch": {}}]
-                )
-            reserve = cost(
-                model,
-                size
-                + 512
-                + sum(
-                    50000
-                    if f.get("fileData", {}).get("mimeType") == "application/pdf"
-                    else 4096
-                    for f in files
-                )
-                + (20000 if search else 0),
-                limit,
-            ) + (56000 if search else 0)
-            start = time.monotonic()
-            async with self.slots:
+        if not 1 <= limit <= 4096:
+            raise Blocked("출력 토큰 한도를 확인해줘.")
+        if len(prompt.encode()) + len(question.encode()) > 60000:
+            raise Blocked("한 번에 보낼 내용이 너무 길어. 나눠서 보내줘.")
+        async with self.slots, AsyncExitStack() as stack:
+            for attempt in range(4):
+                key = str(req) if attempt == 0 else f"{req}:retry{attempt}"
+                start = time.monotonic()
+                # 첨부를 내려받기 전에 예산과 일일 횟수를 한 트랜잭션에서 확보한다.
+                large = bool(files or uploads)
+                reserve = estimate(model, prompt, question, limit, large, feature)
                 await asyncio.to_thread(
-                    self.store.reserve, key, uid, model, reserve, feature
+                    self.store.reserve, key, uid, model, reserve, feature, guild
                 )
                 ok = False
-                retry = 0
+                amount = 0
                 try:
+                    if uploads and not attempt:
+                        await asyncio.to_thread(self.store.verify_hold, key)
+                        async with asyncio.timeout(180):
+                            files, docs = await stack.enter_async_context(uploads)
+                        if docs:
+                            if confidential(docs):
+                                raise Blocked("첨부에서 민감한 정보를 발견했어.")
+                            question += "\n첨부 자료: " + docs
+                    if len(prompt.encode()) + len(question.encode()) > 60000:
+                        raise Blocked("한 번에 보낼 내용이 너무 길어. 나눠서 보내줘.")
+                    data = payload(model, prompt, question, limit, files, feature)
+                    if files:
+                        tokens = await self.count_tokens(model, data["contents"])
+                        if tokens + len(prompt.encode()) + 512 > FILE_TOKENS:
+                            raise Blocked(
+                                "첨부 입력 토큰 한도를 초과했어. 문서를 나눠서 요청해줘."
+                            )
+                    if large:
+                        await asyncio.to_thread(self.store.verify_hold, key)
+                    # 전송 이후 비용을 모르면 예약액을 유지한다.
+                    amount = None
                     result = await self.request(model, data, progress)
                     usage = result.get("usageMetadata", {})
                     inputs, total = (
@@ -127,89 +195,56 @@ class Gemini:
                         and isinstance(total, int)
                         and total >= inputs > 0
                     ):
-                        amount = cost(model, inputs, total - inputs) + 14000 * len(
+                        amount = cost(model, inputs, total - inputs) + QUERY_FEE * len(
                             queries
                         )
-                        await asyncio.to_thread(self.store.settle, key, amount)
-                    parts = candidate.get("content", {}).get("parts", [])
-                    answer = "".join(
-                        p.get("text", "") for p in parts if not p.get("thought")
-                    ).strip()
-                    if image:
-                        for p in parts:
-                            blob = p.get("inlineData", {})
-                            if blob.get("mimeType") in (
-                                "image/png",
-                                "image/jpeg",
-                                "image/webp",
-                            ):
-                                images.append(
-                                    (
-                                        blob["mimeType"].split("/")[1],
-                                        base64.b64decode(blob["data"], validate=True),
-                                    )
-                                )
-                                break
-                        if not images:
-                            raise Blocked("이미지 생성에 실패했어. 횟수는 돌려줄게.")
-                        answer = answer or "완성했어!"
-                    if not answer:
-                        raise Blocked(
-                            "답변을 만들지 못했어. 질문을 바꿔서 다시 물어봐."
-                        )
-                    if search:
-                        links = []
-                        for entry in meta.get("groundingChunks", []):
-                            web = entry.get("web", {})
-                            if web.get("uri", "").startswith("https://"):
-                                links.append(web["uri"])
-                        for item in candidate.get("urlContextMetadata", {}).get(
-                            "urlMetadata", []
-                        ):
-                            if (
-                                item.get("urlRetrievalStatus")
-                                == "URL_RETRIEVAL_STATUS_SUCCESS"
-                            ):
-                                links.append(item["retrievedUrl"])
-                        if feature == "research" and len(set(links)) < 2:
-                            raise Blocked("교차 검증할 출처를 충분히 확보하지 못했어.")
-                        if not links:
-                            raise Blocked(
-                                "확인할 수 있는 출처를 받지 못했어. 최신 정보로 단정하기 어려워."
-                            )
-                        answer += "\n\n**참고 자료**\n" + "\n".join(
-                            f"<{url}>" for url in list(dict.fromkeys(links))[:5]
-                        )
+                    answer = decode(candidate, meta, image, images, search, feature)
                     ok = True
                     return answer
                 except aiohttp.ClientResponseError as exc:
+                    if amount is not None:
+                        raise
                     if exc.status in (400, 401, 403, 404, 429):
-                        await asyncio.to_thread(self.store.settle, key, 0)
+                        amount = 0
+                    # 5xx/타임아웃은 처리 여부를 확인할 수 없어 재전송하지 않는다.
                     if (
                         attempt == 3
-                        or exc.status not in (429, 503, 502, 504, 404)
                         or image
-                        or progress
-                        and exc.status == 502
+                        or not (
+                            exc.status == 429
+                            or (exc.status == 404 and model == DEFAULT)
+                        )
                     ):
                         raise
-                    retry = max(
-                        2**attempt, int((exc.headers or {}).get("Retry-After", "0"))
-                    )
-                    if retry > 60:
+                    delay = (exc.headers or {}).get("Retry-After", "0")
+                    if not delay.isdecimal() or int(delay) > 60:
                         raise
+                    retry = max(2**attempt, int(delay))
                     if model == DEFAULT and (attempt >= 1 or exc.status == 404):
                         model = LITE
                 finally:
                     await asyncio.to_thread(
-                        self.store.query,
-                        "UPDATE calls SET success=?,ms=? WHERE request=?",
-                        int(ok),
-                        int((time.monotonic() - start) * 1000),
+                        self.store.finish,
                         key,
+                        amount,
+                        ok,
+                        int((time.monotonic() - start) * 1000),
                     )
-            await asyncio.sleep(retry)
-            key = f"{req}:retry{attempt + 1}"
+                await asyncio.sleep(retry)
+
+    async def count_tokens(self, model, contents):
+        async with self.session.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:countTokens",
+            headers={"x-goog-api-key": self.key},
+            json={"contents": contents},
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as r:
+            r.raise_for_status()
+            count = (await r.json()).get("totalTokens")
+            if not isinstance(count, int) or count <= 0:
+                raise Blocked("토큰 수를 확인하지 못해서 생성을 중단했어.")
+            return count
 
     async def request(self, model, data, progress):
         method = "streamGenerateContent?alt=sse" if progress else "generateContent"
@@ -257,7 +292,7 @@ class Gemini:
             req,
             uid,
             prompt,
-            clean("참고 대화\n" + context + "\n현재 질문\n" + text),
+            "참고 대화\n" + context + "\n현재 질문\n" + text,
             model,
             **options,
         )

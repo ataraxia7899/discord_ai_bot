@@ -22,6 +22,7 @@ from src.backup import backup
 from src.commands import register_extra
 from src.dialogue import respond, sensitive
 from src.memory import private_context
+from src.privacy import confidential
 from src.store import UNIT, Blocked, Store, now
 
 ROOT = Path(__file__).resolve().parent
@@ -129,7 +130,7 @@ class Chun(discord.Client):
                 self.tree.copy_global_to(guild=g)
                 await self.tree.sync(guild=g)
         logging.info("춘식이 연결 완료")
-        await self.notify("춘식이 연결 완료 · 0.2.0")
+        await self.notify("춘식이 연결 완료 · 0.3.0")
 
     async def close(self):
         self.housekeeping.cancel()
@@ -212,24 +213,25 @@ class Chun(discord.Client):
                 if time.monotonic() - value[0] > self.settings["follow_seconds"]:
                     del self.latest[key]
             await self.budget_notice()
-            due = await self.sql(
-                "SELECT * FROM reminders WHERE stamp<=? ORDER BY stamp LIMIT 10",
-                int(time.time()),
-            )
-            for idx, g, c, u, _, body in due:
+            due = await asyncio.to_thread(self.store.due)
+            for idx, g, c, u, stamp, body in due:
                 channel = self.get_channel(c)
-                if g not in self.allowed or not channel or channel.guild.id != g:
-                    continue
-                try:
-                    await channel.send(
-                        f"<@{u}> ⏰ {body}",
-                        allowed_mentions=discord.AllowedMentions(
-                            users=[discord.Object(u)]
-                        ),
-                    )
-                    await asyncio.to_thread(self.store.delivered, idx)
-                except discord.HTTPException:
-                    logging.warning("일정 전달 실패 #%s", idx)
+                if g in self.allowed and channel and channel.guild.id == g:
+                    try:
+                        await channel.send(
+                            f"<@{u}> ⏰ {body}",
+                            allowed_mentions=discord.AllowedMentions(
+                                users=[discord.Object(u)]
+                            ),
+                        )
+                    except (discord.HTTPException, TimeoutError, aiohttp.ClientError):
+                        logging.warning("일정 전달 실패 #%s", idx)
+                    else:
+                        await asyncio.to_thread(self.store.delivered, idx, stamp)
+                        continue
+                tries = await asyncio.to_thread(self.store.defer_alarm, idx, stamp)
+                if tries == 6:
+                    logging.warning("장기 실패 알림 보류 #%s", idx)
         except Exception as e:
             logging.error("알림 오류 %s", type(e).__name__)
 
@@ -248,15 +250,17 @@ class Chun(discord.Client):
                     - timedelta(minutes=self.settings["history_minutes"]),
                     oldest_first=False,
                 ):
-                    if item.content and (
-                        not item.author.bot or item.author == self.user
+                    if (
+                        item.content
+                        and not confidential(item.content)
+                        and (not item.author.bot or item.author == self.user)
                     ):
                         lines.append(
                             f"{item.author.display_name[:30]}: {item.content[:180]}"
                         )
             except discord.Forbidden:
                 pass
-        if ref:
+        if ref and not confidential(ref.content):
             lines.insert(0, "답장 대상: " + ref.content[:800])
         return "\n".join(reversed(lines))[-4500:]
 
@@ -287,6 +291,13 @@ class Chun(discord.Client):
             or time.monotonic() - previous[0] > self.settings["follow_seconds"]
             or m.reference
         ):
+            return
+        if confidential(m.content):
+            if direct:
+                await m.reply(
+                    "민감한 정보가 감지되어 저장 및 전송을 중단했어. 이미 올린 내용도 확인해줘.",
+                    mention_author=False,
+                )
             return
         if self.waiting >= self.settings["queue"]:
             if direct:
@@ -343,6 +354,7 @@ class Chun(discord.Client):
                 clean(previous[1] + "\n새 메시지: " + text),
                 LITE,
                 32,
+                guild=m.guild.id,
             )
             if verdict.strip().upper() != "YES":
                 return
@@ -359,6 +371,11 @@ def register(bot):
     async def usage(i: discord.Interaction):
         if not admin(i):
             return await i.response.send_message("관리자 전용이야.", ephemeral=True)
+        if i.user.id != bot.owner:
+            report = await asyncio.to_thread(
+                bot.store.report_text, now().strftime("%Y-%m"), guild=i.guild_id
+            )
+            return await i.response.send_message(report, ephemeral=True)
         limit, paused, total, held = await asyncio.to_thread(bot.store.report)
         await i.response.send_message(
             f"{now():%Y-%m} KST · {'중지' if paused else '자동 한도 적용'}\n예산 ${limit / UNIT:.2f} · 95%에서 차단\n정산 ${(total - held) / UNIT:.6f} · 미정산 ${held / UNIT:.6f}",
@@ -427,6 +444,7 @@ def register(bot):
                 bot.system + " 이 답변은 요청자만 볼 수 있어.",
                 notes,
                 질문,
+                guild=i.guild_id,
             )
         except Blocked as e:
             result = str(e)
@@ -440,6 +458,10 @@ def register(bot):
         내용: app_commands.Range[str, 1, 500],
         반복: Literal["없음", "매일", "매주"] = "없음",
     ):
+        if sensitive(내용):
+            return await i.response.send_message(
+                "민감한 내용은 알림에 넣을 수 없어.", ephemeral=True
+            )
         stamp = int(time.time()) + 분 * 60
         idx = await asyncio.to_thread(
             bot.store.schedule,

@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from defusedxml.ElementTree import iterparse
 
-from .ai import clean
+from .privacy import clean
 from .store import Blocked
 
 M = 1024**2
@@ -63,25 +63,45 @@ def extract(f, ext):
             parts.append(entry)
             shared = entry.endswith("sharedStrings.xml")
             with z.open(entry) as stream:
-                for _, e in iterparse(stream, events=["end"]):
+                # 처리한 셀과 행은 부모에서도 제거해 빈 노드가 커지지 않도록 한다.
+                parents = []
+                capture = None
+                for event, e in iterparse(
+                    stream, events=("start", "end"), forbid_dtd=True
+                ):
                     tag = e.tag.split("}")[-1]
+                    if event == "start":
+                        if len(parents) >= 128:
+                            raise Blocked("문서의 중첩이 너무 깊어.")
+                        parents.append(e)
+                        if ext == ".xlsx" and tag in ("si", "c") and capture is None:
+                            capture = e
+                        continue
+                    parents.pop()
+                    if capture is not None and capture is not e:
+                        continue
                     value = ""
-                    if ext == ".xlsx" and tag in ("si", "c"):
+                    if e is capture:
                         value = "".join(e.itertext())
+                        capture = None
                         if shared:
+                            if len(strings) >= 18000:
+                                return clean(" ".join(parts)[:18000]) + " [이후 생략]"
                             strings.append(value)
                         elif (
                             e.get("t") == "s"
                             and value.isdecimal()
+                            and len(value) < 9
                             and int(value) < len(strings)
                         ):
                             value = strings[int(value)]
                         if not shared:
                             value = e.get("r", "") + "=" + value
-                        e.clear()
                     elif ext != ".xlsx" and tag == "t":
                         value = e.text or ""
-                        e.clear()
+                    e.clear()
+                    if parents:
+                        parents[-1].remove(e)
                     if value:
                         size += len(value) + 1
                         if not shared:

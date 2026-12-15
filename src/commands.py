@@ -11,7 +11,7 @@ from discord import app_commands
 from .ai import LITE, clean
 from .backup import backup
 from .dialogue import sensitive
-from .store import now
+from .store import UNIT, now
 
 
 async def respond(i, text):
@@ -29,6 +29,39 @@ def register_extra(bot):
     def admin(i):
         return owner(i) or i.permissions.manage_guild
 
+    @cmd(
+        name="미정산",
+        description="소유자 전용 · 15분 이상 지난 예약 조회 및 확인된 비용 반영",
+    )
+    async def pending(i: discord.Interaction, 요청번호: str = "", 확인금액: str = ""):
+        if not owner(i):
+            return await respond(i, "소유자 전용이야.")
+        if 요청번호 or 확인금액:
+            import re
+            from decimal import Decimal
+
+            if not 요청번호 or not re.fullmatch(
+                r"[0-9]{1,4}(?:[.][0-9]{1,6})?", 확인금액
+            ):
+                return await respond(
+                    i, "요청번호와 확인된 USD 금액을 소수점 6자리 이내로 입력해줘."
+                )
+            amount = int(Decimal(확인금액) * UNIT)
+            await asyncio.to_thread(bot.store.reconcile, 요청번호, amount)
+            return await respond(i, f"정산 완료 · ${amount / UNIT:.6f}")
+        rows = await asyncio.to_thread(bot.store.pending)
+        await respond(
+            i,
+            "Google 청구 내역을 확인한 뒤 요청번호와 실제 USD 금액을 함께 입력해줘.\n"
+            + (
+                "\n".join(
+                    f"{month} · {model} · ${amount / UNIT:.6f} · `{key}`"
+                    for key, month, model, amount in rows
+                )
+                or "미정산 내역 없음"
+            ),
+        )
+
     @cmd(name="통계", description="월별 모델·기능별 사용량과 사용자별 집계")
     async def stats(
         i: discord.Interaction, 사용자: discord.Member = None, 지난달: bool = False
@@ -44,6 +77,7 @@ def register_extra(bot):
                 bot.store.report_text,
                 d.strftime("%Y-%m"),
                 사용자.id if 사용자 else None,
+                None if owner(i) else i.guild_id,
             ),
         )
 
@@ -230,6 +264,7 @@ def register_extra(bot):
             LITE,
             1200,
             feature="summary",
+            guild=i.guild_id,
         )
         await respond(i, result)
 
@@ -289,14 +324,18 @@ def register_extra(bot):
 
     @cmd(name="버전", description="현재 실행 버전")
     async def version(i: discord.Interaction):
-        await respond(i, "춘식이 0.2.0 · DB v2")
+        await respond(i, "춘식이 0.3.0 · DB v3")
 
     @cmd(name="패널", description="예산과 운영 상태 확인 및 제어")
     async def panel(i: discord.Interaction):
         if not admin(i):
             return await respond(i, "관리자 전용이야.")
         await i.response.send_message(
-            await asyncio.to_thread(bot.store.report_text, now().strftime("%Y-%m")),
+            await asyncio.to_thread(
+                bot.store.report_text,
+                now().strftime("%Y-%m"),
+                guild=None if owner(i) else i.guild_id,
+            ),
             view=Panel(bot),
             ephemeral=True,
         )
@@ -377,7 +416,9 @@ class Panel(discord.ui.View):
     async def refresh(self, i, b):
         await i.response.edit_message(
             content=await asyncio.to_thread(
-                self.bot.store.report_text, now().strftime("%Y-%m")
+                self.bot.store.report_text,
+                now().strftime("%Y-%m"),
+                guild=None if i.user.id == self.bot.owner else i.guild_id,
             )
         )
 
