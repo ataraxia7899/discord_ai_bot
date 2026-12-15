@@ -11,7 +11,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from bot import Chun
+from bot import Chun, bound_workers
 from src.ai import Gemini
 from src.store import Store
 
@@ -32,6 +32,7 @@ async def respond(request):
 
 
 async def probe():
+    bound_workers()
     app = web.Application()
     app.router.add_post("/", respond)
     stats = {"python": platform.python_version(), "import_MiB": rss()}

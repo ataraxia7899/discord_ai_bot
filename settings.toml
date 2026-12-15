@@ -1,0 +1,7 @@
+[limits]
+concurrency = 5
+per_user = 3
+queue = 20
+follow_seconds = 60
+history_minutes = 10
+history_messages = 20
