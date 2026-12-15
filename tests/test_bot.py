@@ -1,4 +1,5 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,9 +8,39 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from bot import Chun
+from bot import Chun, main
 from src.ai import DEFAULT, Gemini, called, clean, cost
 from src.store import Blocked, Store
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("bot.ROOT", root))
+        self.enterContext(patch("bot.os.umask"))
+        self.enterContext(patch.dict(os.environ, {"DATA_DIR": str(root)}, clear=True))
+        self.client = self.enterContext(patch("bot.Chun"))
+        self.env = root / ".env"
+
+    def test_dotenv_with_host_override(self):
+        self.env.write_text(
+            "DISCORD_TOKEN=file-token\nGEMINI_API_KEY=file-key\nOWNER_ID=1\nGUILD_IDS=2,3\n",
+            encoding="utf-8-sig",
+        )
+        os.environ["DISCORD_TOKEN"] = "host-token"
+        main()
+        owner, guilds, _, key = self.client.call_args.args
+        self.assertEqual((owner, guilds, key), (1, {2, 3}, "file-key"))
+        self.client.return_value.run.assert_called_once_with("host-token")
+
+    def test_reports_only_missing_or_blank_names(self):
+        self.env.write_text("DISCORD_TOKEN=file-token\nOWNER_ID=1\nGUILD_IDS='  '\n")
+        with self.assertRaises(SystemExit) as error:
+            main()
+        self.assertEqual(
+            str(error.exception), "누락 또는 빈 값 — GEMINI_API_KEY, GUILD_IDS"
+        )
+        self.client.assert_not_called()
 
 
 class Base:

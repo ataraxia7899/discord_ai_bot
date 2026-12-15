@@ -515,13 +515,15 @@ def register(bot):
 
 def main():
     os.umask(0o077)
-    if not all(
-        os.getenv(k)
-        for k in ("DISCORD_TOKEN", "GEMINI_API_KEY", "OWNER_ID", "GUILD_IDS")
-    ):
-        raise SystemExit(
-            "DISCORD_TOKEN, GEMINI_API_KEY, OWNER_ID, GUILD_IDS 환경변수를 확인하세요."
-        )
+
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env", override=False, encoding="utf-8-sig")
+    required = ("DISCORD_TOKEN", "GEMINI_API_KEY", "OWNER_ID", "GUILD_IDS")
+    missing = [k for k in required if not os.getenv(k, "").strip()]
+    if missing:
+        raise SystemExit("누락 또는 빈 값 — " + ", ".join(missing))
+
     path = Path(os.getenv("DATA_DIR", "data"))
     path.mkdir(parents=True, exist_ok=True)
     bot = Chun(

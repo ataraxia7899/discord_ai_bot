@@ -13,3 +13,4 @@ cffi==2.1.1
 cryptography==51.0.1
 defusedxml==0.7.1
 pycparser==3.12
+python-dotenv==1.2.1
