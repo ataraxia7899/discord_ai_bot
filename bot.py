@@ -1,0 +1,417 @@
+import asyncio
+import logging
+import os
+import random
+import resource
+import time
+from collections import Counter, OrderedDict
+from datetime import timedelta
+from pathlib import Path
+from typing import Literal
+
+import aiohttp
+import discord
+from discord import app_commands
+from discord.ext import tasks
+
+from src.ai import DEFAULT, LITE, Gemini, called, clean
+from src.store import UNIT, Blocked, Store, now
+
+ROOT = Path(__file__).resolve().parent
+
+
+def personality():
+    return (ROOT / "prompts/personality.md").read_text(encoding="utf-8")
+
+
+class Commands(app_commands.CommandTree):
+    async def interaction_check(self, i):
+        return i.guild_id in self.client.allowed
+
+    async def on_error(self, i, error):
+        logging.error("명령 오류 %s", type(getattr(error, "original", error)).__name__)
+        if i.response.is_done():
+            await i.followup.send("처리에 실패했어.", ephemeral=True)
+        else:
+            await i.response.send_message("처리에 실패했어.", ephemeral=True)
+
+
+class Chun(discord.Client):
+    def __init__(self, owner, guilds, store, key):
+        intents = discord.Intents.none()
+        intents.guilds = intents.guild_messages = intents.message_content = True
+        super().__init__(
+            intents=intents,
+            max_messages=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.owner, self.allowed, self.store, self.key = owner, guilds, store, key
+        self.tree = Commands(self)
+        self.system = personality()
+        self.latest = OrderedDict()
+        self.last_notice = None
+        self.active = Counter()
+        self.per_user = {}
+        self.waiting = 0
+        self.session = None
+        register(self)
+
+    async def setup_hook(self):
+        self.session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=6))
+        self.ai = Gemini(self.store, self.session, self.key)
+        self.remind.start()
+
+    async def on_ready(self):
+        for g in self.guilds:
+            if g.id in self.allowed:
+                self.tree.copy_global_to(guild=g)
+                await self.tree.sync(guild=g)
+        logging.info("춘식이 연결 완료")
+
+    async def close(self):
+        self.remind.cancel()
+        if self.session:
+            await self.session.close()
+        await super().close()
+
+    async def on_error(self, event_method, *args, **kwargs):
+        logging.error("이벤트 실패 %s", event_method)
+
+    async def sql(self, sql, *args):
+        return await asyncio.to_thread(self.store.query, sql, *args)
+
+    async def budget_notice(self):
+        destination = os.getenv("ADMIN_CHANNEL_ID", "")
+        if not destination.isdecimal():
+            return
+        channel = self.get_channel(int(destination))
+        if (
+            not channel
+            or getattr(getattr(channel, "guild", None), "id", None) not in self.allowed
+        ):
+            return
+        limit, _, total, held = await asyncio.to_thread(self.store.report)
+        stage = next((n for n in (95, 85, 70) if total * 100 >= limit * n), 0)
+        marker = (now().strftime("%Y-%m"), stage)
+        if stage and self.last_notice != marker:
+            try:
+                await channel.send(
+                    f"춘식이 월 예산 {stage}% 도달 · 예약 포함 ${total / UNIT:.4f} / ${limit / UNIT:.2f}"
+                )
+            except discord.HTTPException:
+                logging.warning("관리 채널에 알림을 보낼 수 없습니다.")
+        self.last_notice = marker
+
+    @tasks.loop(seconds=20)
+    async def remind(self):
+        try:
+            for key, value in list(self.latest.items()):
+                if time.monotonic() - value[0] > 60:
+                    del self.latest[key]
+            await self.budget_notice()
+            due = await self.sql(
+                "SELECT * FROM reminders WHERE stamp<=? ORDER BY stamp LIMIT 10",
+                int(time.time()),
+            )
+            for idx, g, c, u, _, body in due:
+                channel = self.get_channel(c)
+                if g not in self.allowed or not channel or channel.guild.id != g:
+                    continue
+                try:
+                    await channel.send(
+                        f"<@{u}> ⏰ {body}",
+                        allowed_mentions=discord.AllowedMentions(
+                            users=[discord.Object(u)]
+                        ),
+                    )
+                    await self.sql("DELETE FROM reminders WHERE id=?", idx)
+                except discord.HTTPException:
+                    logging.warning("일정 전달 실패 #%s", idx)
+        except Exception as e:
+            logging.error("알림 오류 %s", type(e).__name__)
+
+    @remind.before_loop
+    async def start_reminders(self):
+        await self.wait_until_ready()
+
+    async def history_text(self, m, ref):
+        lines = []
+        if os.getenv("CHANNEL_CONTEXT") == "1":
+            try:
+                async for item in m.channel.history(
+                    limit=20,
+                    before=m,
+                    after=m.created_at - timedelta(minutes=10),
+                    oldest_first=False,
+                ):
+                    if item.content and (
+                        not item.author.bot or item.author == self.user
+                    ):
+                        lines.append(
+                            f"{item.author.display_name[:30]}: {item.content[:180]}"
+                        )
+            except discord.Forbidden:
+                pass
+        if ref:
+            lines.insert(0, "답장 대상: " + ref.content[:800])
+        return "\n".join(reversed(lines))[-4500:]
+
+    async def on_message(self, m):
+        if (
+            not m.guild
+            or m.guild.id not in self.allowed
+            or m.author.bot
+            or m.webhook_id
+            or not m.content.strip()
+        ):
+            return
+        uid = m.author.id
+        key = (m.channel.id, uid)
+        ref = m.reference.resolved if m.reference else None
+        if not isinstance(ref, discord.Message) or ref.channel.id != m.channel.id:
+            ref = None
+        direct = called(m.content, self.user.id) or (
+            ref is not None and ref.author == self.user
+        )
+        previous = self.latest.get(key)
+        if not direct and (
+            not previous or time.monotonic() - previous[0] > 60 or m.reference
+        ):
+            return
+        if self.waiting >= 20:
+            if direct:
+                await m.reply(
+                    "요청이 밀려 있어. 조금 뒤에 다시 불러줘.", mention_author=False
+                )
+            return
+        self.waiting += 1
+        self.active[uid] += 1
+        sem = self.per_user.setdefault(uid, asyncio.Semaphore(3))
+        try:
+            async with sem:
+                await self.answer(m, direct, previous, key, ref)
+        except Exception as e:
+            logging.warning("대화 실패 %s", type(e).__name__)
+            if direct:
+                msg = (
+                    str(e)
+                    if isinstance(e, Blocked)
+                    else "지금은 답변을 만들 수 없어. 잠시 뒤 다시 불러줘."
+                )
+                await m.reply(msg, mention_author=False)
+        finally:
+            self.waiting -= 1
+            self.active[uid] -= 1
+            if not self.active[uid]:
+                del self.active[uid], self.per_user[uid]
+
+    async def answer(self, m, direct, previous, key, ref):
+        uid = m.author.id
+        text = m.content
+        if previous and time.monotonic() - previous[0] > 60:
+            previous = None
+        if not direct:
+            if not previous:
+                return
+            verdict = await self.ai.generate(
+                f"check:{m.id}",
+                uid,
+                "바로 앞 대화에 대한 후속 질문이면 YES, 아니면 NO만 출력해.",
+                clean(previous[1] + "\n새 메시지: " + text),
+                LITE,
+                32,
+            )
+            if verdict.strip().upper() != "YES":
+                return
+        async with m.channel.typing():
+            context = await self.history_text(m, ref)
+            if previous:
+                context += "\n내 직전 대화: " + previous[1]
+            common = await asyncio.to_thread(self.store.memories, m.guild.id, uid, True)
+            if common:
+                context += "\n공용 메모: " + "\n".join(t for _, t in common)[:900]
+            model = DEFAULT
+            if text.startswith(("춘식아 카본으로 ", "춘식아 Carbon ")):
+                model = "gemini-4-carbon"
+            elif text.startswith("춘식아 네온으로 "):
+                model = "gemini-4-neon"
+            answer = await self.ai.chat(m.id, uid, self.system, context, text, model)
+        for start in range(0, len(answer), 1900):
+            await m.reply(answer[start : start + 1900], mention_author=False)
+        if key not in self.latest or self.latest[key][2] < m.id:
+            self.latest[key] = (
+                time.monotonic(),
+                text[:280] + "\n춘식이: " + answer[:500],
+                m.id,
+            )
+            self.latest.move_to_end(key)
+            if len(self.latest) > 128:
+                self.latest.popitem(last=False)
+
+
+def register(bot):
+    cmd = bot.tree.command
+
+    def admin(i):
+        return i.user.id == bot.owner or i.permissions.manage_guild
+
+    @cmd(name="사용량", description="이번 달 전체 사용량과 예약액 확인 (관리자)")
+    async def usage(i: discord.Interaction):
+        if not admin(i):
+            return await i.response.send_message("관리자 전용이야.", ephemeral=True)
+        limit, paused, total, held = await asyncio.to_thread(bot.store.report)
+        await i.response.send_message(
+            f"{now():%Y-%m} KST · {'중지' if paused else '자동 한도 적용'}\n예산 ${limit / UNIT:.2f} · 95%에서 차단\n정산 ${(total - held) / UNIT:.6f} · 미정산 ${held / UNIT:.6f}",
+            ephemeral=True,
+        )
+
+    @cmd(name="관리", description="봇 전체 설정 (소유자)")
+    async def manage(
+        i: discord.Interaction,
+        작업: Literal["중지", "재개", "예산", "프롬프트 갱신"],
+        달러: app_commands.Range[int, 1, 1000] = 10,
+    ):
+        if i.user.id != bot.owner:
+            return await i.response.send_message("소유자 전용이야.", ephemeral=True)
+        if 작업 == "예산":
+            await bot.sql("UPDATE config SET budget=?", 달러 * UNIT)
+        elif 작업 == "프롬프트 갱신":
+            bot.system = personality()
+        else:
+            await bot.sql("UPDATE config SET paused=?", int(작업 == "중지"))
+        await i.response.send_message(
+            f"{작업} 적용 완료" + (f" · 월 ${달러}" if 작업 == "예산" else ""),
+            ephemeral=True,
+        )
+
+    @cmd(name="기억", description="개인 기억 또는 서버 전체 공유 메모 관리")
+    async def memory(
+        i: discord.Interaction,
+        작업: Literal["개인저장", "서버공유", "개인목록", "공용목록", "삭제"],
+        내용: str = "",
+    ):
+        g, u = i.guild_id, i.user.id
+        if 작업 == "삭제":
+            ok = (
+                내용.isdecimal()
+                and len(내용) < 19
+                and await asyncio.to_thread(bot.store.delete, g, u, int(내용), admin(i))
+            )
+            result = "삭제했어." if ok else "삭제할 수 없어. 내용에 메모 번호를 적어줘."
+        elif 작업.endswith("목록"):
+            rows = await asyncio.to_thread(bot.store.memories, g, u, 작업 == "공용목록")
+            result = (
+                "\n".join(f"#{idx} {text}" for idx, text in rows)
+                or "저장된 기억이 없어."
+            )
+        elif not 1 <= len(내용.strip()) <= 80 or clean(내용) != 내용:
+            result = "민감한 정보 없이 1~80자로 적어줘."
+        else:
+            shared = 작업 == "서버공유"
+            [(idx,)] = await bot.sql(
+                "INSERT INTO memory(guild,uid,shared,body) VALUES(?,?,?,?) RETURNING id",
+                g,
+                u,
+                shared,
+                내용,
+            )
+            result = f"#{idx} " + (
+                "서버 전체에 공유했어." if shared else "개인 기억으로 저장했어."
+            )
+        await i.response.send_message(result, ephemeral=True)
+
+    @cmd(name="질문", description="개인 기억을 참고해 나만 볼 수 있는 답변 받기")
+    async def ask(i: discord.Interaction, 질문: str):
+        await i.response.defer(ephemeral=True, thinking=True)
+        notes = await asyncio.to_thread(
+            bot.store.memories, i.guild_id, i.user.id, False
+        )
+        try:
+            result = await bot.ai.chat(
+                i.id,
+                i.user.id,
+                bot.system,
+                "개인 메모\n" + "\n".join(t for _, t in notes),
+                질문,
+            )
+        except Blocked as e:
+            result = str(e)
+        for start in range(0, len(result), 1900):
+            await i.followup.send(result[start : start + 1900], ephemeral=True)
+
+    @cmd(name="알림", description="현재 채널에 일정 알림 등록 (메시지는 공개됨)")
+    async def alarm(
+        i: discord.Interaction,
+        분: app_commands.Range[int, 1, 525600],
+        내용: app_commands.Range[str, 1, 500],
+    ):
+        stamp = int(time.time()) + 분 * 60
+        [(idx,)] = await bot.sql(
+            "INSERT INTO reminders(guild,channel,uid,stamp,body) VALUES(?,?,?,?,?) RETURNING id",
+            i.guild_id,
+            i.channel_id,
+            i.user.id,
+            stamp,
+            내용,
+        )
+        await i.response.send_message(
+            f"#{idx} · <t:{stamp}:f> 이 채널에 알려줄게.", ephemeral=True
+        )
+
+    @cmd(name="일정", description="내 알림 조회 또는 번호로 취소")
+    async def schedule(i: discord.Interaction, 취소번호: int = 0):
+        if 취소번호:
+            await bot.sql(
+                "DELETE FROM reminders WHERE id=? AND guild=? AND uid=?",
+                취소번호,
+                i.guild_id,
+                i.user.id,
+            )
+        rows = await bot.sql(
+            "SELECT id,stamp,body FROM reminders WHERE guild=? AND uid=? ORDER BY stamp LIMIT 15",
+            i.guild_id,
+            i.user.id,
+        )
+        await i.response.send_message(
+            "\n".join(f"#{idx} <t:{t}:f> {s[:60]}" for idx, t, s in rows)
+            or "등록된 일정이 없어.",
+            ephemeral=True,
+        )
+
+    @cmd(name="선택", description="쉼표로 구분한 항목 중 하나 선택")
+    async def pick(i: discord.Interaction, 후보: str):
+        options = [v.strip() for v in 후보.split(",") if v.strip()]
+        await i.response.send_message(
+            random.choice(options)[:500] if options else "후보가 없어."
+        )
+
+    @cmd(name="상태", description="연결 상태 및 프로세스 최대 메모리 확인")
+    async def status(i: discord.Interaction):
+        await i.response.send_message(
+            f"지연 {bot.latency * 1000:.0f}ms · 최대 RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024:.1f} MiB · 채팅 요청 {bot.waiting}개",
+            ephemeral=True,
+        )
+
+
+def main():
+    os.umask(0o077)
+    if not all(
+        os.getenv(k)
+        for k in ("DISCORD_TOKEN", "GEMINI_API_KEY", "OWNER_ID", "GUILD_IDS")
+    ):
+        raise SystemExit(
+            "DISCORD_TOKEN, GEMINI_API_KEY, OWNER_ID, GUILD_IDS 환경변수를 확인하세요."
+        )
+    path = Path(os.getenv("DATA_DIR", "data"))
+    path.mkdir(parents=True, exist_ok=True)
+    bot = Chun(
+        int(os.environ["OWNER_ID"]),
+        {int(x) for x in os.environ["GUILD_IDS"].split(",")},
+        Store(path / "chun.sqlite"),
+        os.environ["GEMINI_API_KEY"],
+    )
+    bot.run(os.environ["DISCORD_TOKEN"])
+
+
+if __name__ == "__main__":
+    main()

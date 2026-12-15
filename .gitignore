@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 춘식이 비공개 설정 및 운영 데이터
+.env*
+!.env.example
+data/
+logs/
+backups/
+.venv/
+*.sqlite*
+__pycache__/
+.ruff_cache/
+*.pyc
