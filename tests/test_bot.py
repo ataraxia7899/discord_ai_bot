@@ -4,12 +4,14 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from bot import Chun, main
 from src.ai import DEFAULT, Gemini, called, clean, cost
+from src.local import needs_channel_history
 from src.store import Blocked, Store
 
 
@@ -134,6 +136,113 @@ class Integration(Base, unittest.IsolatedAsyncioTestCase):
             await self.bot.on_message(NS(**{**vars(self.m), field: value}))
         self.bot.ai.chat.assert_not_awaited()
         self.bot.ai.generate.assert_not_awaited()
+
+    async def test_context_selection(self):
+        for question in [
+            "춘식아 저게 무슨 말이냐",
+            "춘식아 저게 무슨 말이야?",
+            "춘식아 얘네 무슨 얘기 하는 거야?",
+            "춘식아 누가 맞는 말 하는 거야?",
+            "춘식아 방금 대화 좀 설명해 줘.",
+            "<@3> 이게 뭐야?",
+            "춘식아 위 대화 참고해서 뭐 먹을지 추천해줘",
+            "춘식아 쟤네 왜 싸우는 거임",
+            "춘식아 방금 뭐라고 했어?",
+        ]:
+            with self.subTest(question=question):
+                self.assertTrue(needs_channel_history(question))
+        for question in [
+            "춘식아 안녕",
+            "춘식아 대한민국 수도가 어디야?",
+            "춘식아 서울 날씨 알려줘",
+            "춘식아 UBW가 무슨 뜻이야?",
+            "춘식아 2+2",
+            "춘식아 고양이 그려줘",
+            "춘식아 이게 뭐야 https://example.com",
+            "춘식아 이게 뭐야 'UBW'",
+            "춘식아 위 대화 참고하지 말고 독립적으로 답해줘",
+            "춘식아 방금 대화는 빼고 설명해줘",
+            "춘식아 대화형 AI가 뭐야?",
+        ]:
+            with self.subTest(question=question):
+                self.assertFalse(needs_channel_history(question))
+
+    async def test_context_only_requested(self):
+        os.environ["CHANNEL_CONTEXT"] = "2"
+        self.m.created_at = datetime.now(timezone.utc)
+        author = NS(display_name="친구", bot=False)
+
+        async def history(**kwargs):
+            yield NS(id=10, author=author, content="헤븐즈필도 보심?")
+            yield NS(id=9, author=author, content="비밀번호 1234")
+            yield NS(id=8, author=author, content="UBW 보셨어요?")
+
+        self.m.channel.history = MagicMock(side_effect=history)
+        self.m.content = "춘식아 저게 무슨 말이냐"
+        await self.bot.on_message(self.m)
+        self.m.channel.history.assert_called_once_with(
+            limit=20,
+            before=self.m,
+            after=self.m.created_at - timedelta(minutes=10),
+            oldest_first=False,
+        )
+        self.bot.ai.chat.assert_awaited_once()
+        self.bot.ai.generate.assert_not_awaited()
+        self.assertEqual(
+            self.bot.ai.chat.await_args.args[3].partition("\n사용자 말투 선호:")[0],
+            "친구: UBW 보셨어요?\n친구: 헤븐즈필도 보심?",
+        )
+
+    async def test_no_channel_read_for_standalone(self):
+        os.environ["CHANNEL_CONTEXT"] = "2"
+        self.m.channel.history = MagicMock(
+            side_effect=AssertionError("unexpected history")
+        )
+        self.m.content = "춘식아 대한민국 수도가 어디야?"
+        await self.bot.on_message(self.m)
+        self.bot.ai.chat.assert_awaited_once()
+        self.assertEqual(
+            self.bot.ai.chat.await_args.args[3].partition("\n사용자 말투 선호:")[0], ""
+        )
+        self.bot.ai.generate.assert_not_awaited()
+        self.m.channel.history.assert_not_called()
+
+    async def test_reply_and_attachment_priority(self):
+        os.environ["CHANNEL_CONTEXT"] = "2"
+        self.m.created_at = datetime.now(timezone.utc)
+        self.m.content = "춘식아 저게 무슨 말이냐"
+        ref = NS(id=10, content="UBW", author=NS(bot=False, display_name="친구"))
+
+        async def history(**kwargs):
+            yield ref
+            yield NS(id=8, content="페이트", author=ref.author)
+
+        self.m.channel.history = MagicMock(side_effect=history)
+        self.assertEqual(await self.bot.history_text(self.m, ref), "답장 대상: UBW")
+        self.m.attachments = [NS()]
+        self.assertEqual(await self.bot.history_text(self.m, None), "")
+        self.m.channel.history.assert_not_called()
+        self.m.content = "춘식아 위 대화도 참고해 줘"
+        self.assertEqual(
+            await self.bot.history_text(self.m, ref), "친구: 페이트\n답장 대상: UBW"
+        )
+        self.m.channel.history.assert_called_once()
+
+    async def test_context_legacy_modes(self):
+        self.m.created_at = datetime.now(timezone.utc)
+
+        async def history(**kwargs):
+            yield NS(id=1, content="채팅", author=NS(bot=False, display_name="친구"))
+
+        self.m.channel.history = MagicMock(side_effect=history)
+        self.m.content = "춘식아 방금 대화 요약해줘"
+        for mode in ("0", "invalid"):
+            os.environ["CHANNEL_CONTEXT"] = mode
+            self.assertEqual(await self.bot.history_text(self.m, None), "")
+        self.m.channel.history.assert_not_called()
+        os.environ["CHANNEL_CONTEXT"] = "1"
+        self.m.content = "춘식아 안녕"
+        self.assertEqual(await self.bot.history_text(self.m, None), "친구: 채팅")
 
     async def test_follow(self):
         await self.bot.on_message(self.m)

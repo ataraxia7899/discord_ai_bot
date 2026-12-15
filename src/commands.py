@@ -1,4 +1,5 @@
 import asyncio
+import os
 import random
 import time
 from datetime import timedelta
@@ -324,7 +325,9 @@ def register_extra(bot):
 
     @cmd(name="버전", description="현재 실행 버전")
     async def version(i: discord.Interaction):
-        await respond(i, f"춘식이 0.4.0 · DB v3 · {bot.provider}")
+        mode = os.getenv("CHANNEL_CONTEXT", "0").strip()
+        context = {"1": "항상", "2": "선택"}.get(mode, "꺼짐")
+        await respond(i, f"춘식이 0.4.1 · DB v3 · {bot.provider} · 채널 문맥 {context}")
 
     @cmd(name="패널", description="예산과 운영 상태 확인 및 제어")
     async def panel(i: discord.Interaction):

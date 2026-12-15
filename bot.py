@@ -21,6 +21,7 @@ from src.ai import LITE, Gemini, called, clean
 from src.backup import backup
 from src.commands import register_extra
 from src.dialogue import respond, sensitive
+from src.local import needs_channel_history
 from src.memory import private_context
 from src.privacy import confidential
 from src.store import UNIT, Blocked, Store, now
@@ -137,7 +138,7 @@ class Chun(discord.Client):
                     self.provider,
                     len(synced),
                 )
-        await self.notify(f"춘식이 연결 완료 · 0.4.0 · {self.provider}")
+        await self.notify(f"춘식이 연결 완료 · 0.4.1 · {self.provider}")
 
     async def close(self):
         self.housekeeping.cancel()
@@ -248,7 +249,14 @@ class Chun(discord.Client):
 
     async def history_text(self, m, ref):
         lines = []
-        if os.getenv("CHANNEL_CONTEXT") == "1":
+        mode = os.getenv("CHANNEL_CONTEXT", "0").strip()
+        if mode == "1" or (
+            mode == "2"
+            and needs_channel_history(
+                m.content,
+                has_target=bool(ref or m.reference or getattr(m, "attachments", ())),
+            )
+        ):
             try:
                 async for item in m.channel.history(
                     limit=self.settings["history_messages"],
@@ -259,6 +267,7 @@ class Chun(discord.Client):
                 ):
                     if (
                         item.content
+                        and (not ref or item.id != ref.id)
                         and not confidential(item.content)
                         and (not item.author.bot or item.author == self.user)
                     ):
