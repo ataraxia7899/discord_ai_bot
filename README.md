@@ -105,4 +105,6 @@ python restore.py data/backups/YYYYMMDD.aes data/chun.sqlite data/restored.sqlit
 
 소유자의 /점검 명령으로 현재 채널의 누락 권한과 Google 모델 메타데이터 접근 결과를 확인합니다. HTTP 200만으로 유료 생성이나 크레딧 적용이 검증되지는 않습니다. /사용량을 확인한 뒤 짧은 테스트 질문으로 실제 결과를 비교하세요. /일정수정은 현재 채널에서 본인이 등록한 알림만 바꿉니다.
 
+생성 요청이 거절되면 콘솔의 `[Gemini]` 줄에서 모델, 호출 방식, HTTP 상태 코드를 확인하세요. HTTP 402는 결제 거절로 처리하며 해당 요청을 재시도하지 않고 예약액을 해제합니다. [AI Studio 결제](https://aistudio.google.com/billing)에서 API 키가 속한 프로젝트의 결제 방식을 확인하세요. [Google 선불 결제 안내](https://aistudio.google.com/docs/billing#cloud-credits-prepay)에 따르면 선불 잔액이 0이면 적용 가능한 Cloud 크레딧이 있어도 사용이 중단됩니다. 5xx처럼 과금 여부가 불확실한 요청은 미정산으로 남습니다. 기존 미정산 금액은 실제 청구 여부를 확인한 뒤에만 정산하세요.
+
 비공개 /질문의 장기 맥락을 위해 저장된 본인의 질문 24개가 쌓이면 그중 앞 16개를 Flash-Lite로 압축합니다. 요약은 가장 오래된 원문 기준 30일 뒤 만료되며 /기억관리 초기화 시 함께 삭제합니다. 요약 비용은 전체 예산에 포함됩니다. /기능 memory 비활성화로 자동 기억과 요약을 끌 수 있습니다.

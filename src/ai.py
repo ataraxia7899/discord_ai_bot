@@ -1,9 +1,11 @@
 import asyncio
 import base64
 import json
+import logging
 import re
 import time
 from contextlib import AsyncExitStack
+from http import HTTPStatus
 
 import aiohttp
 
@@ -204,8 +206,25 @@ class Gemini:
                 except aiohttp.ClientResponseError as exc:
                     if amount is not None:
                         raise
-                    if exc.status in (400, 401, 403, 404, 429):
+                    # 헤더, 응답 본문, 예외 문자열에는 키나 사용자 데이터가 포함될 수 있다.
+                    try:
+                        status = HTTPStatus(exc.status).name
+                    except ValueError:
+                        status = "UNKNOWN"
+                    logging.warning(
+                        "[Gemini] %s · %s · HTTP %d %s",
+                        model,
+                        "streamGenerateContent" if progress else "generateContent",
+                        exc.status,
+                        status,
+                    )
+                    if exc.status in (400, 401, 402, 403, 404, 429):
                         amount = 0
+                    if exc.status == 402:
+                        raise Blocked(
+                            "Gemini가 결제 문제로 요청을 거절했어(HTTP 402). "
+                            "봇 소유자가 AI Studio에서 프로젝트 결제 상태와 선불 잔액을 확인해 줘."
+                        ) from None
                     # 5xx/타임아웃은 처리 여부를 확인할 수 없어 재전송하지 않는다.
                     if (
                         attempt == 3

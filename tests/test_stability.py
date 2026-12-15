@@ -193,12 +193,35 @@ class Regression(unittest.IsolatedAsyncioTestCase):
         self.ai.request.assert_not_awaited()
         self.assertEqual(self.db.report()[2:], (0, 0))
 
+    async def test_http_402_no_charge_no_retry_or_secret_logging(self):
+        self.db.reserve("prior", 4, DEFAULT, 5000, guild=2)
+        self.ai.request.side_effect = aiohttp.ClientResponseError(
+            MagicMock(),
+            (),
+            status=402,
+            message="private-body",
+            headers={"x-goog-api-key": "private-key"},
+        )
+        with self.assertLogs(level="WARNING") as logs:
+            with self.assertRaisesRegex(Blocked, "HTTP 402") as error:
+                await self.ai.generate(
+                    "402", 4, "", "private-question", guild=2, progress=AsyncMock()
+                )
+        self.assertEqual(self.ai.request.await_count, 1)
+        self.assertEqual(self.db.report()[2:], (5000, 5000))
+        self.assertIn(
+            "streamGenerateContent · HTTP 402 PAYMENT_REQUIRED", logs.output[0]
+        )
+        self.assertNotIn("private-", str(logs.output) + str(error.exception))
+
     async def test_http_503_single_hold_and_manual_settlement(self):
         self.ai.request.side_effect = aiohttp.ClientResponseError(
             MagicMock(), (), status=503
         )
-        with self.assertRaises(aiohttp.ClientResponseError):
-            await self.ai.generate("503", 4, "", "abc", guild=2)
+        with self.assertLogs(level="WARNING") as logs:
+            with self.assertRaises(aiohttp.ClientResponseError):
+                await self.ai.generate("503", 4, "", "abc", guild=2)
+        self.assertIn("generateContent · HTTP 503 SERVICE_UNAVAILABLE", logs.output[0])
         self.assertEqual(self.ai.request.await_count, 1)
         self.assertEqual(len(self.db.query("SELECT * FROM costs")), 1)
         self.assertGreater(self.db.report()[3], 0)
