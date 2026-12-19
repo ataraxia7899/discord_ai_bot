@@ -14,17 +14,22 @@ from .privacy import confidential
 from .store import Blocked, now
 from .vertex import InlineBody
 
-# 100만 토큰당 달러. 비용은 마이크로달러 단위로 올림
+HELIUM = "gemini-helium"
+HYDROGEN = "gemini-4-hydrogen"
+DEFAULT = HELIUM
+LITE = "gemini-3.5-flash-lite"
+IMAGE = "gemini-3.1-flash-lite-image"
+FALLBACKS = {HELIUM: HYDROGEN, HYDROGEN: LITE}
+
+# 100만 토큰당 USD 단가의 10배. 비용은 마이크로달러 단위로 올림
 RATES = {
-    "gemini-4-hydrogen": (15, 75),
-    "gemini-3.5-flash-lite": (3, 25),
+    HELIUM: (15, 75),
+    HYDROGEN: (15, 75),
+    LITE: (3, 25),
+    IMAGE: (3, 300),
     "gemini-4-neon": (30, 150),
     "gemini-4-carbon": (40, 200),
 }
-IMAGE = "gemini-3.1-flash-lite-image"
-RATES[IMAGE] = (3, 300)
-DEFAULT = "gemini-4-hydrogen"
-LITE = "gemini-3.5-flash-lite"
 
 
 def cost(model, inputs, outputs):
@@ -64,13 +69,13 @@ def payload(model, prompt, question, limit, files, feature):
     if model == IMAGE:
         config.update(responseModalities=["IMAGE"], imageConfig={"imageSize": "1K"})
     else:
-        config["thinkingConfig"] = {
-            "thinkingLevel": "MINIMAL"
-            if model == LITE
-            else "MEDIUM"
-            if feature in ("research", "analysis")
-            else "LOW"
-        }
+        if model == LITE or (model == HELIUM and feature == "chat"):
+            level = "MINIMAL"
+        elif feature in ("research", "analysis"):
+            level = "MEDIUM"
+        else:
+            level = "LOW"
+        config["thinkingConfig"] = {"thinkingLevel": level}
         data["systemInstruction"] = {"parts": [{"text": prompt}]}
     if feature in ("search", "research", "url"):
         data["tools"] = [{"urlContext" if feature == "url" else "googleSearch": {}}]
@@ -245,7 +250,7 @@ class Gemini:
                         amount = 0
                     if self.vertex and (
                         exc.status in (401, 402, 403)
-                        or (exc.status == 404 and model != DEFAULT)
+                        or (exc.status == 404 and model not in FALLBACKS)
                     ):
                         tip = {
                             401: "서비스 계정 인증을 확인해 줘.",
@@ -265,7 +270,7 @@ class Gemini:
                         or image
                         or not (
                             exc.status == 429
-                            or (exc.status == 404 and model == DEFAULT)
+                            or (exc.status == 404 and model in FALLBACKS)
                         )
                     ):
                         raise
@@ -273,8 +278,8 @@ class Gemini:
                     if not delay.isdecimal() or int(delay) > 60:
                         raise
                     retry = max(2**attempt, int(delay))
-                    if model == DEFAULT and (attempt >= 1 or exc.status == 404):
-                        model = LITE
+                    if model in FALLBACKS and (attempt >= 1 or exc.status == 404):
+                        model = FALLBACKS[model]
                 finally:
                     await asyncio.to_thread(
                         self.store.finish,

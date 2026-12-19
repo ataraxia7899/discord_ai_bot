@@ -7,7 +7,7 @@ from contextlib import AsyncExitStack
 
 import discord
 
-from .ai import DEFAULT, IMAGE, called, clean
+from .ai import DEFAULT, HELIUM, HYDROGEN, IMAGE, called, clean
 from .files import attachments
 from .local import alarm, route, simple, strip_call, ttl
 from .memory import adapt, consolidate
@@ -201,6 +201,12 @@ async def respond(bot, m, key, ref, previous, request, force):
         "네온으로|복잡한 코드|아키텍처 분석|심층 분석", text
     ):
         model = "gemini-4-neon"
+    elif text.lower().startswith(("춘식아 헬륨으로 ", "춘식아 helium ")):
+        model = HELIUM
+    elif text.lower().startswith(
+        ("춘식아 하이드로젠으로 ", "춘식아 하이드로겐으로 ", "춘식아 hydrogen ")
+    ):
+        model = HYDROGEN
     images = []
     status = None
     last = time.monotonic()
@@ -222,7 +228,7 @@ async def respond(bot, m, key, ref, previous, request, force):
             last = time.monotonic()
             await show(body[:1800] + " …")
 
-    cachekey = (g, m.channel.id, uid, text)
+    cachekey = (g, m.channel.id, uid, model, text)
     cached = bot.cache.get(cachekey)
     cacheable = (
         mode == "search"

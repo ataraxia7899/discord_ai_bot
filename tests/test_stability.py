@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 
 from bot import Chun
-from src.ai import DEFAULT, IMAGE, Gemini
+from src.ai import DEFAULT, HYDROGEN, IMAGE, Gemini, cost, payload
 from src.backup import backup, restore, secret
 from src.dialogue import local
 from src.local import route
@@ -58,6 +58,95 @@ class Regression(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, BACKUP_ENCRYPTION_KEY="invalid!"):
             with self.assertRaises(ValueError):
                 secret()
+
+    def test_helium_pricing_and_thinking(self):
+        self.assertEqual(DEFAULT, "gemini-helium")
+        self.assertEqual(cost(DEFAULT, 1_000_000, 0), 1_500_000)
+        self.assertEqual(cost(DEFAULT, 0, 1_000_000), 7_500_000)
+        for model, feature, level in [
+            (DEFAULT, "chat", "MINIMAL"),
+            (HYDROGEN, "chat", "LOW"),
+            (DEFAULT, "analysis", "MEDIUM"),
+            (DEFAULT, "search", "LOW"),
+        ]:
+            config = payload(model, "", "hi", 1024, [], feature)["generationConfig"]
+            self.assertEqual(config["thinkingConfig"], {"thinkingLevel": level})
+
+    async def test_model_selection_and_private_chat(self):
+        cmd = self.bot.tree.get_command("모델")
+        choices = {choice.value for choice in cmd.parameters[0].choices}
+        self.assertEqual(
+            choices,
+            {
+                "gemini-helium",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-3.5-flash-lite",
+            },
+        )
+        i = NS(
+            id=31, guild_id=2, user=NS(id=4), response=MagicMock(), followup=AsyncMock()
+        )
+        i.response.is_done.return_value = True
+        i.response.defer = AsyncMock()
+        await cmd.callback(i, HYDROGEN)
+        self.assertEqual(self.db.setting("model", DEFAULT), DEFAULT)
+        i.user.id = self.bot.owner
+        for model in (HYDROGEN, DEFAULT):
+            await cmd.callback(i, model)
+            self.assertEqual(Store(self.db.path).setting("model"), model)
+            await self.bot.tree.get_command("버전").callback(i)
+            self.assertIn(model, i.followup.send.await_args.args[0])
+            await self.bot.tree.get_command("질문").callback(i, "안녕")
+            self.assertEqual(self.ai.request.await_args.args[0], model)
+            i.id += 1
+
+    async def test_chat_model_overrides(self):
+        for text, model in [
+            ("춘식아 안녕", DEFAULT),
+            ("춘식아 하이드로젠으로 한 줄만 설명해 줘", HYDROGEN),
+            ("춘식아 네온으로 도움 줘", "gemini-4-neon"),
+            ("춘식아 카본으로 도움 줘", "gemini-4-carbon"),
+            ("춘식아 다시 안녕", DEFAULT),
+        ]:
+            self.m.id += 1
+            self.m.content = text
+            self.ai.request.reset_mock()
+            await self.bot.on_message(self.m)
+            self.ai.request.assert_awaited_once()
+            self.assertEqual(self.ai.request.await_args.args[0], model)
+        self.db.put("model", HYDROGEN)
+        for text, model in [
+            ("춘식아 헬륨으로 안녕", DEFAULT),
+            ("춘식아 안녕", HYDROGEN),
+        ]:
+            self.m.content = text
+            self.m.id += 1
+            await self.bot.on_message(self.m)
+            self.assertEqual(self.ai.request.await_args.args[0], model)
+        self.assertEqual(self.db.setting("model"), HYDROGEN)
+
+    async def test_helium_404_uses_hydrogen_in_same_provider(self):
+        self.ai.vertex = MagicMock()
+        self.ai.vertex.headers = AsyncMock(return_value={"Authorization": "test"})
+        self.ai.request.side_effect = [
+            aiohttp.ClientResponseError(MagicMock(), (), status=404),
+            self.ai.request.return_value,
+        ]
+        with (
+            patch("src.ai.asyncio.sleep", new=AsyncMock()),
+            self.assertLogs(level="WARNING"),
+        ):
+            result = await self.ai.generate("newmodel", 4, "", "hi", guild=2)
+        self.assertEqual(result, "ok")
+        self.assertEqual(
+            [c.args[0] for c in self.ai.request.await_args_list], [DEFAULT, HYDROGEN]
+        )
+        self.assertEqual(
+            self.db.query("SELECT model,amount,pending FROM costs ORDER BY request"),
+            [(DEFAULT, 0, 0), (HYDROGEN, 165, 0)],
+        )
+        self.assertEqual(self.ai.vertex.headers.await_count, 2)
 
     def test_sensitive(self):
         for text in (

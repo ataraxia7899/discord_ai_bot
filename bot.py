@@ -17,7 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from src.ai import LITE, Gemini, called, clean
+from src.ai import DEFAULT, LITE, Gemini, called, clean
 from src.backup import backup
 from src.commands import register_extra
 from src.dialogue import respond, sensitive
@@ -138,7 +138,7 @@ class Chun(discord.Client):
                     self.provider,
                     len(synced),
                 )
-        await self.notify(f"춘식이 연결 완료 · 0.4.1 · {self.provider}")
+        await self.notify(f"춘식이 연결 완료 · 0.4.2 · {self.provider}")
 
     async def close(self):
         self.housekeeping.cancel()
@@ -460,6 +460,7 @@ def register(bot):
                 bot.system + " 이 답변은 요청자만 볼 수 있어.",
                 notes,
                 질문,
+                model=await asyncio.to_thread(bot.store.setting, "model", DEFAULT),
                 guild=i.guild_id,
             )
         except Blocked as e:

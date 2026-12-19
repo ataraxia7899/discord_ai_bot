@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import discord
 from discord import app_commands
 
-from .ai import LITE, clean
+from .ai import DEFAULT, LITE, RATES, clean
 from .backup import backup
 from .dialogue import sensitive
 from .store import UNIT, Blocked, now
@@ -106,7 +106,12 @@ def register_extra(bot):
     @cmd(name="모델", description="기본 대화 모델 선택")
     async def model(
         i: discord.Interaction,
-        이름: Literal["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-neon"],
+        이름: Literal[
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-4-neon",
+        ],
     ):
         if not owner(i):
             return await respond(i, "소유자 전용이야.")
@@ -327,7 +332,11 @@ def register_extra(bot):
     async def version(i: discord.Interaction):
         mode = os.getenv("CHANNEL_CONTEXT", "0").strip()
         context = {"1": "항상", "2": "선택"}.get(mode, "꺼짐")
-        await respond(i, f"춘식이 0.4.1 · DB v3 · {bot.provider} · 채널 문맥 {context}")
+        model = await asyncio.to_thread(bot.store.setting, "model", DEFAULT)
+        await respond(
+            i,
+            f"춘식이 0.4.2 · DB v3 · {bot.provider} · 채널 문맥 {context} · 기본 모델 {model}",
+        )
 
     @cmd(name="패널", description="예산과 운영 상태 확인 및 제어")
     async def panel(i: discord.Interaction):
@@ -377,7 +386,6 @@ def register_extra(bot):
         if not owner(i):
             return await respond(i, "소유자 전용이야.")
         await i.response.defer(ephemeral=True)
-        from .ai import RATES
 
         permissions = [
             "view_channel",
@@ -390,8 +398,6 @@ def register_extra(bot):
         report = ["현재 채널 누락 권한 · " + (", ".join(missing) or "없음")]
         report.append("연결 방식 · " + bot.provider)
         if bot.vertex:
-            from .ai import DEFAULT
-
             model = await asyncio.to_thread(bot.store.setting, "model", DEFAULT)
             try:
                 await bot.ai.count_tokens(
