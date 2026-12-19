@@ -164,10 +164,12 @@ class Gemini:
         images=None,
         guild=None,
         uploads=None,
+        article_url=None,
     ):
         if confidential(question):
             raise Blocked("인증정보나 개인정보를 제거하고 다시 요청해줘.")
-        search = feature in ("search", "research", "url")
+        wire = "article" if article_url and feature == "url" else feature
+        search = wire in ("search", "research", "url")
         image = model == IMAGE
         if not 1 <= limit <= 4096:
             raise Blocked("출력 토큰 한도를 확인해줘.")
@@ -179,7 +181,7 @@ class Gemini:
                 start = time.monotonic()
                 # 첨부를 내려받기 전에 예산과 일일 횟수를 한 트랜잭션에서 확보한다.
                 large = bool(files or uploads)
-                reserve = estimate(model, prompt, question, limit, large, feature)
+                reserve = estimate(model, prompt, question, limit, large, wire)
                 await asyncio.to_thread(
                     self.store.reserve, key, uid, model, reserve, feature, guild
                 )
@@ -196,7 +198,7 @@ class Gemini:
                             question += "\n첨부 자료: " + docs
                     if len(prompt.encode()) + len(question.encode()) > 60000:
                         raise Blocked("한 번에 보낼 내용이 너무 길어. 나눠서 보내줘.")
-                    data = payload(model, prompt, question, limit, files, feature)
+                    data = payload(model, prompt, question, limit, files, wire)
                     if files:
                         tokens = await self.count_tokens(model, data["contents"])
                         if tokens + len(prompt.encode()) + 512 > FILE_TOKENS:
@@ -228,6 +230,8 @@ class Gemini:
                             queries
                         )
                     answer = decode(candidate, meta, image, images, search, feature)
+                    if article_url:
+                        answer += f"\n\n**원문** <{article_url}>"
                     ok = True
                     return answer
                 except aiohttp.ClientResponseError as exc:
@@ -327,18 +331,25 @@ class Gemini:
                 return await r.json()
             chunks = []
             result = {}
+            candidate = {}
             async for line in r.content:
                 if not line.startswith(b"data:"):
                     continue
+                if line[5:].strip() == b"[DONE]":
+                    break
                 event = json.loads(line[5:])
                 if "usageMetadata" in event:
                     result["usageMetadata"] = event["usageMetadata"]
                 for c in event.get("candidates", []):
+                    for field in ("urlContextMetadata", "groundingMetadata"):
+                        if c.get(field):
+                            candidate.setdefault(field, {}).update(c[field])
                     for p in c.get("content", {}).get("parts", []):
                         if not p.get("thought"):
                             chunks.append(p.get("text", ""))
                 await progress("".join(chunks))
-            result["candidates"] = [{"content": {"parts": [{"text": "".join(chunks)}]}}]
+            candidate["content"] = {"parts": [{"text": "".join(chunks)}]}
+            result["candidates"] = [candidate]
             return result
 
     async def chat(self, req, uid, system, context, text, model=DEFAULT, **options):

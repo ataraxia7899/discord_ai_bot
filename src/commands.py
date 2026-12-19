@@ -335,7 +335,7 @@ def register_extra(bot):
         model = await asyncio.to_thread(bot.store.setting, "model", DEFAULT)
         await respond(
             i,
-            f"춘식이 0.4.2 · DB v3 · {bot.provider} · 채널 문맥 {context} · 기본 모델 {model}",
+            f"춘식이 0.4.3 · DB v3 · {bot.provider} · 채널 문맥 {context} · 기본 모델 {model}",
         )
 
     @cmd(name="패널", description="예산과 운영 상태 확인 및 제어")

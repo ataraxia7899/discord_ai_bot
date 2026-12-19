@@ -138,7 +138,7 @@ class Chun(discord.Client):
                     self.provider,
                     len(synced),
                 )
-        await self.notify(f"춘식이 연결 완료 · 0.4.2 · {self.provider}")
+        await self.notify(f"춘식이 연결 완료 · 0.4.3 · {self.provider}")
 
     async def close(self):
         self.housekeeping.cancel()
